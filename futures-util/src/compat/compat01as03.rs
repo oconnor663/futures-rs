@@ -1,3 +1,4 @@
+use core::async_iter::{AsyncIterator as Stream03, PollNext};
 use futures_01::executor::{
     spawn as spawn01, Notify as Notify01, NotifyHandle as NotifyHandle01, Spawn as Spawn01,
     UnsafeNotify as UnsafeNotify01,
@@ -5,7 +6,7 @@ use futures_01::executor::{
 use futures_01::{Async as Async01, Future as Future01, Stream as Stream01};
 #[cfg(feature = "sink")]
 use futures_01::{AsyncSink as AsyncSink01, Sink as Sink01};
-use futures_core::{future::Future as Future03, stream::Stream as Stream03, task as task03};
+use futures_core::{future::Future as Future03, task as task03};
 #[cfg(feature = "sink")]
 use futures_sink::Sink as Sink03;
 use std::boxed::Box;
@@ -89,7 +90,7 @@ pub trait Stream01CompatExt: Stream01 {
     /// Converts a futures 0.1
     /// [`Stream<Item = T, Error = E>`](futures_01::stream::Stream)
     /// into a futures 0.3
-    /// [`Stream<Item = Result<T, E>>`](futures_core::stream::Stream).
+    /// [`AsyncIterator<Item = Result<T, E>>`](futures_core::stream::AsyncIterator).
     ///
     /// ```
     /// # if cfg!(miri) { return; } // https://github.com/rust-lang/futures-rs/issues/2514
@@ -164,15 +165,17 @@ impl<Fut: Future01> Future03 for Compat01As03<Fut> {
 impl<St: Stream01> Stream03 for Compat01As03<St> {
     type Item = Result<St::Item, St::Error>;
 
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> task03::Poll<Option<Self::Item>> {
-        match self.in_notify(cx, Stream01::poll)? {
-            Async01::Ready(Some(t)) => task03::Poll::Ready(Some(Ok(t))),
-            Async01::Ready(None) => task03::Poll::Ready(None),
-            Async01::NotReady => task03::Poll::Pending,
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        match self.in_notify(cx, Stream01::poll) {
+            Ok(Async01::Ready(Some(t))) => PollNext::Item(Ok(t)),
+            Ok(Async01::Ready(None)) => PollNext::Done,
+            Ok(Async01::NotReady) => PollNext::Pending,
+            Err(e) => PollNext::Item(Err(e)),
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> task03::Poll<()> {
+        task03::Poll::Ready(())
     }
 }
 
@@ -225,15 +228,17 @@ where
 {
     type Item = Result<S::Item, S::Error>;
 
-    fn poll_next(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> task03::Poll<Option<Self::Item>> {
-        match self.in_notify(cx, Stream01::poll)? {
-            Async01::Ready(Some(t)) => task03::Poll::Ready(Some(Ok(t))),
-            Async01::Ready(None) => task03::Poll::Ready(None),
-            Async01::NotReady => task03::Poll::Pending,
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        match self.in_notify(cx, Stream01::poll) {
+            Ok(Async01::Ready(Some(t))) => PollNext::Item(Ok(t)),
+            Ok(Async01::Ready(None)) => PollNext::Done,
+            Ok(Async01::NotReady) => PollNext::Pending,
+            Err(e) => PollNext::Item(Err(e)),
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> task03::Poll<()> {
+        task03::Poll::Ready(())
     }
 }
 

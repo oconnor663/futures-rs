@@ -3,7 +3,8 @@ use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
 use futures_core::ready;
-use futures_core::stream::{Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 
@@ -46,7 +47,7 @@ where
 impl<'a, Si, St, Ok, Error> SendAll<'a, Si, St>
 where
     Si: Sink<Ok, Error = Error> + Unpin + ?Sized,
-    St: TryStream<Ok = Ok, Error = Error> + Stream + Unpin + ?Sized,
+    St: TryStream<Ok = Ok, Error = Error> + AsyncIterator + Unpin + ?Sized,
 {
     pub(super) fn new(sink: &'a mut Si, stream: &'a mut St) -> Self {
         Self { sink, stream: stream.fuse(), buffered: None }
@@ -71,7 +72,7 @@ where
 impl<Si, St, Ok, Error> Future for SendAll<'_, Si, St>
 where
     Si: Sink<Ok, Error = Error> + Unpin + ?Sized,
-    St: Stream<Item = Result<Ok, Error>> + Unpin + ?Sized,
+    St: AsyncIterator<Item = Result<Ok, Error>> + Unpin + ?Sized,
 {
     type Output = Result<(), Error>;
 
@@ -80,17 +81,30 @@ where
         // If we've got an item buffered already, we need to write it to the
         // sink before we can do anything else
         if let Some(item) = this.buffered.take() {
-            ready!(this.try_start_send(cx, item))?
+            match this.try_start_send(cx, item)? {
+                Poll::Ready(()) => {}
+                Poll::Pending => {
+                    let _ = Pin::new(&mut this.stream).poll_progress(cx);
+                    return Poll::Pending;
+                }
+            }
         }
 
         loop {
-            match this.stream.try_poll_next_unpin(cx)? {
-                Poll::Ready(Some(item)) => ready!(this.try_start_send(cx, item))?,
-                Poll::Ready(None) => {
+            match this.stream.try_poll_next_unpin(cx) {
+                PollNext::Item(Ok(item)) => match this.try_start_send(cx, item)? {
+                    Poll::Ready(()) => {}
+                    Poll::Pending => {
+                        let _ = Pin::new(&mut this.stream).poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                },
+                PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                PollNext::Done => {
                     ready!(Pin::new(&mut this.sink).poll_flush(cx))?;
                     return Poll::Ready(Ok(()));
                 }
-                Poll::Pending => {
+                PollNext::Pending => {
                     ready!(Pin::new(&mut this.sink).poll_flush(cx))?;
                     return Poll::Pending;
                 }

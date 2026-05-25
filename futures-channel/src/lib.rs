@@ -12,6 +12,7 @@
 //! library is activated, and it is activated by default.
 
 #![no_std]
+#![feature(async_iterator)]
 #![doc(test(
     no_crate_inject,
     attr(

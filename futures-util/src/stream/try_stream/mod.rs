@@ -14,12 +14,13 @@ use crate::stream::assert_stream;
 use crate::stream::{Inspect, Map};
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 
 use futures_core::{
     future::{Future, TryFuture},
     stream::TryStream,
-    task::{Context, Poll},
+    task::Context,
 };
 
 mod and_then;
@@ -27,24 +28,24 @@ mod and_then;
 pub use self::and_then::AndThen;
 
 delegate_all!(
-    /// Stream for the [`err_into`](super::TryStreamExt::err_into) method.
+    /// AsyncIterator for the [`err_into`](super::TryStreamExt::err_into) method.
     ErrInto<St, E>(
         MapErr<St, IntoFn<E>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (.)] + New[|x: St| MapErr::new(x, into_fn())]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (.)] + New[|x: St| MapErr::new(x, into_fn())]
 );
 
 delegate_all!(
-    /// Stream for the [`inspect_ok`](super::TryStreamExt::inspect_ok) method.
+    /// AsyncIterator for the [`inspect_ok`](super::TryStreamExt::inspect_ok) method.
     InspectOk<St, F>(
         Inspect<IntoStream<St>, InspectOkFn<F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Inspect::new(IntoStream::new(x), inspect_ok_fn(f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Inspect::new(IntoStream::new(x), inspect_ok_fn(f))]
 );
 
 delegate_all!(
-    /// Stream for the [`inspect_err`](super::TryStreamExt::inspect_err) method.
+    /// AsyncIterator for the [`inspect_err`](super::TryStreamExt::inspect_err) method.
     InspectErr<St, F>(
         Inspect<IntoStream<St>, InspectErrFn<F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Inspect::new(IntoStream::new(x), inspect_err_fn(f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Inspect::new(IntoStream::new(x), inspect_err_fn(f))]
 );
 
 mod into_stream;
@@ -52,17 +53,17 @@ mod into_stream;
 pub use self::into_stream::IntoStream;
 
 delegate_all!(
-    /// Stream for the [`map_ok`](super::TryStreamExt::map_ok) method.
+    /// AsyncIterator for the [`map_ok`](super::TryStreamExt::map_ok) method.
     MapOk<St, F>(
         Map<IntoStream<St>, MapOkFn<F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Map::new(IntoStream::new(x), map_ok_fn(f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Map::new(IntoStream::new(x), map_ok_fn(f))]
 );
 
 delegate_all!(
-    /// Stream for the [`map_err`](super::TryStreamExt::map_err) method.
+    /// AsyncIterator for the [`map_err`](super::TryStreamExt::map_err) method.
     MapErr<St, F>(
         Map<IntoStream<St>, MapErrFn<F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Map::new(IntoStream::new(x), map_err_fn(f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| Map::new(IntoStream::new(x), map_err_fn(f))]
 );
 
 mod or_else;
@@ -354,23 +355,25 @@ pub trait TryStreamExt: TryStream {
     }
 
     /// Wraps a [`TryStream`] into a type that implements
-    /// [`Stream`](futures_core::stream::Stream)
+    /// [`AsyncIterator`](futures_core::stream::AsyncIterator)
     ///
     /// [`TryStream`]s currently do not implement the
-    /// [`Stream`](futures_core::stream::Stream) trait because of limitations
+    /// [`AsyncIterator`](futures_core::stream::AsyncIterator) trait because of limitations
     /// of the compiler.
     ///
     /// # Examples
     ///
     /// ```
-    /// use futures::stream::{Stream, TryStream, TryStreamExt};
+    /// #![feature(async_iterator)]
+    /// use core::async_iter::AsyncIterator;
+    /// use futures::stream::{TryStream, TryStreamExt};
     ///
     /// # type T = i32;
     /// # type E = ();
     /// fn make_try_stream() -> impl TryStream<Ok = T, Error = E> { // ... }
     /// # futures::stream::empty()
     /// # }
-    /// fn take_stream(stream: impl Stream<Item = Result<T, E>>) { /* ... */ }
+    /// fn take_stream(stream: impl AsyncIterator<Item = Result<T, E>>) { /* ... */ }
     ///
     /// take_stream(make_try_stream().into_stream());
     /// ```
@@ -385,7 +388,7 @@ pub trait TryStreamExt: TryStream {
     /// If an error is encountered before the next item, the error is returned
     /// instead.
     ///
-    /// This is similar to the `Stream::next` combinator, but returns a
+    /// This is similar to the `AsyncIterator::next` combinator, but returns a
     /// `Result<Option<T>, E>` rather than an `Option<Result<T, E>>`, making
     /// for easy use with the `?` operator.
     ///
@@ -1064,6 +1067,7 @@ pub trait TryStreamExt: TryStream {
     ///
     /// Results are returned in the order of addition:
     /// ```
+    /// #![feature(async_iterator)]
     /// # futures::executor::block_on(async {
     /// use futures::channel::oneshot;
     /// use futures::future::lazy;
@@ -1127,7 +1131,7 @@ pub trait TryStreamExt: TryStream {
     fn try_poll_next_unpin(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Self::Ok, Self::Error>>>
+    ) -> PollNext<Result<Self::Ok, Self::Error>>
     where
         Self: Unpin,
     {
@@ -1135,7 +1139,7 @@ pub trait TryStreamExt: TryStream {
     }
 
     /// Wraps a [`TryStream`] into a stream compatible with libraries using
-    /// futures 0.1 `Stream`. Requires the `compat` feature to be enabled.
+    /// futures 0.1 `AsyncIterator`. Requires the `compat` feature to be enabled.
     /// ```
     /// # if cfg!(miri) { return; } // Miri does not support epoll
     /// use futures::future::{FutureExt, TryFutureExt};

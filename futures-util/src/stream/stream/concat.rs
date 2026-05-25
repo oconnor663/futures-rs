@@ -1,7 +1,7 @@
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -9,7 +9,7 @@ pin_project! {
     /// Future for the [`concat`](super::StreamExt::concat) method.
     #[derive(Debug)]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct Concat<St: Stream> {
+    pub struct Concat<St: AsyncIterator> {
         #[pin]
         stream: St,
         accum: Option<St::Item>,
@@ -18,7 +18,7 @@ pin_project! {
 
 impl<St> Concat<St>
 where
-    St: Stream,
+    St: AsyncIterator,
     St::Item: Extend<<St::Item as IntoIterator>::Item> + IntoIterator + Default,
 {
     pub(super) fn new(stream: St) -> Self {
@@ -28,7 +28,7 @@ where
 
 impl<St> Future for Concat<St>
 where
-    St: Stream,
+    St: AsyncIterator,
     St::Item: Extend<<St::Item as IntoIterator>::Item> + IntoIterator + Default,
 {
     type Output = St::Item;
@@ -37,9 +37,10 @@ where
         let mut this = self.project();
 
         loop {
-            match ready!(this.stream.as_mut().poll_next(cx)) {
-                None => return Poll::Ready(this.accum.take().unwrap_or_default()),
-                Some(e) => {
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Done => return Poll::Ready(this.accum.take().unwrap_or_default()),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Item(e) => {
                     if let Some(a) = this.accum {
                         a.extend(e)
                     } else {

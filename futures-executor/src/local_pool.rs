@@ -1,6 +1,6 @@
 use crate::enter;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::future::Future;
-use futures_core::stream::Stream;
 use futures_core::task::{Context, Poll};
 use futures_task::{waker_ref, ArcWake};
 use futures_task::{FutureObj, LocalFutureObj, LocalSpawn, Spawn, SpawnError};
@@ -8,7 +8,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::stream::StreamExt;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
-use std::pin::pin;
+use std::pin::{pin, Pin};
 use std::rc::{Rc, Weak};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -206,10 +206,10 @@ impl LocalPool {
 
                 match self.pool.poll_next_unpin(cx) {
                     // Success!
-                    Poll::Ready(Some(())) => return Poll::Ready(true),
+                    PollNext::Item(()) => return Poll::Ready(true),
                     // The pool was empty.
-                    Poll::Ready(None) => return Poll::Ready(false),
-                    Poll::Pending => (),
+                    PollNext::Done => return Poll::Ready(false),
+                    PollNext::Pending => (),
                 }
 
                 if !self.incoming.borrow().is_empty() {
@@ -284,9 +284,9 @@ impl LocalPool {
             }
 
             match pool_ret {
-                Poll::Ready(Some(())) => continue,
-                Poll::Ready(None) => return Poll::Ready(()),
-                Poll::Pending => return Poll::Pending,
+                PollNext::Item(()) => continue,
+                PollNext::Done => return Poll::Ready(()),
+                PollNext::Pending => return Poll::Pending,
             }
         }
     }
@@ -320,41 +320,45 @@ pub fn block_on<F: Future>(f: F) -> F::Output {
 ///
 /// When `next` is called on the resulting `BlockingStream`, the caller
 /// will be blocked until the next element of the `Stream` becomes available.
-pub fn block_on_stream<S: Stream + Unpin>(stream: S) -> BlockingStream<S> {
+pub fn block_on_stream<S: AsyncIterator + Unpin>(stream: S) -> BlockingStream<S> {
     BlockingStream { stream }
 }
 
 /// An iterator which blocks on values from a stream until they become available.
 #[derive(Debug)]
-pub struct BlockingStream<S: Stream + Unpin> {
+pub struct BlockingStream<S: AsyncIterator + Unpin> {
     stream: S,
 }
 
-impl<S: Stream + Unpin> Deref for BlockingStream<S> {
+impl<S: AsyncIterator + Unpin> Deref for BlockingStream<S> {
     type Target = S;
     fn deref(&self) -> &Self::Target {
         &self.stream
     }
 }
 
-impl<S: Stream + Unpin> DerefMut for BlockingStream<S> {
+impl<S: AsyncIterator + Unpin> DerefMut for BlockingStream<S> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.stream
     }
 }
 
-impl<S: Stream + Unpin> BlockingStream<S> {
+impl<S: AsyncIterator + Unpin> BlockingStream<S> {
     /// Convert this `BlockingStream` into the inner `Stream` type.
     pub fn into_inner(self) -> S {
         self.stream
     }
 }
 
-impl<S: Stream + Unpin> Iterator for BlockingStream<S> {
+impl<S: AsyncIterator + Unpin> Iterator for BlockingStream<S> {
     type Item = S::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        LocalPool::new().run_until(self.stream.next())
+        run_executor(|cx| match Pin::new(&mut self.stream).poll_next(cx) {
+            PollNext::Item(item) => Poll::Ready(Some(item)),
+            PollNext::Pending => Poll::Pending,
+            PollNext::Done => Poll::Ready(None),
+        })
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

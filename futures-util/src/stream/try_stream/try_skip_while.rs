@@ -1,15 +1,15 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::TryFuture;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`try_skip_while`](super::TryStreamExt::try_skip_while)
+    /// AsyncIterator for the [`try_skip_while`](super::TryStreamExt::try_skip_while)
     /// method.
     #[must_use = "streams do nothing unless polled"]
     pub struct TrySkipWhile<St, Fut, F> where St: TryStream {
@@ -52,7 +52,7 @@ where
     delegate_access_inner!(stream, St, ());
 }
 
-impl<St, Fut, F> Stream for TrySkipWhile<St, Fut, F>
+impl<St, Fut, F> AsyncIterator for TrySkipWhile<St, Fut, F>
 where
     St: TryStream,
     F: FnMut(&St::Ok) -> Fut,
@@ -60,30 +60,50 @@ where
 {
     type Item = Result<St::Ok, St::Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
         if *this.done_skipping {
             return this.stream.try_poll_next(cx);
         }
 
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.pending_fut.as_mut().as_pin_mut() {
-                let res = ready!(fut.try_poll(cx));
+                let res = match fut.try_poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return PollNext::Pending;
+                    }
+                };
                 this.pending_fut.set(None);
-                let skipped = res?;
                 let item = this.pending_item.take();
-                if !skipped {
-                    *this.done_skipping = true;
-                    break item.map(Ok);
+                match res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        *this.done_skipping = true;
+                        return PollNext::Item(Ok(item.unwrap()));
+                    }
+                    Err(e) => return PollNext::Item(Err(e)),
                 }
-            } else if let Some(item) = ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                this.pending_fut.set(Some((this.f)(&item)));
-                *this.pending_item = Some(item);
             } else {
-                break None;
+                match this.stream.as_mut().try_poll_next(cx) {
+                    PollNext::Item(Ok(item)) => {
+                        this.pending_fut.set(Some((this.f)(&item)));
+                        *this.pending_item = Some(item);
+                    }
+                    PollNext::Item(Err(e)) => return PollNext::Item(Err(e)),
+                    PollNext::Pending => return PollNext::Pending,
+                    PollNext::Done => return PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        assert!(this.pending_fut.is_none());
+        this.stream.as_mut().poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

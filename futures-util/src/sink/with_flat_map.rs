@@ -2,7 +2,8 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::pin::Pin;
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
@@ -40,7 +41,7 @@ impl<Si, Item, U, St, F> WithFlatMap<Si, Item, U, St, F>
 where
     Si: Sink<Item>,
     F: FnMut(U) -> St,
-    St: Stream<Item = Result<Item, Si::Error>>,
+    St: AsyncIterator<Item = Result<Item, Si::Error>>,
 {
     pub(super) fn new(sink: Si, f: F) -> Self {
         Self { sink, f, stream: None, buffer: None, _marker: PhantomData }
@@ -52,16 +53,31 @@ where
         let mut this = self.project();
 
         if this.buffer.is_some() {
-            ready!(this.sink.as_mut().poll_ready(cx))?;
+            match this.sink.as_mut().poll_ready(cx)? {
+                Poll::Ready(()) => {}
+                Poll::Pending => {
+                    if let Some(stream) = this.stream.as_mut().as_pin_mut() {
+                        let _ = stream.poll_progress(cx);
+                    }
+                    return Poll::Pending;
+                }
+            }
             let item = this.buffer.take().unwrap();
             this.sink.as_mut().start_send(item)?;
         }
         if let Some(mut some_stream) = this.stream.as_mut().as_pin_mut() {
-            while let Some(item) = ready!(some_stream.as_mut().poll_next(cx)?) {
+            loop {
+                let item = match some_stream.as_mut().poll_next(cx) {
+                    PollNext::Item(Ok(item)) => item,
+                    PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => break,
+                };
                 match this.sink.as_mut().poll_ready(cx)? {
                     Poll::Ready(()) => this.sink.as_mut().start_send(item)?,
                     Poll::Pending => {
                         *this.buffer = Some(item);
+                        let _ = some_stream.as_mut().poll_progress(cx);
                         return Poll::Pending;
                     }
                 };
@@ -72,12 +88,12 @@ where
     }
 }
 
-// Forwarding impl of Stream from the underlying sink
-impl<S, Item, U, St, F> Stream for WithFlatMap<S, Item, U, St, F>
+// Forwarding impl of AsyncIterator from the underlying sink
+impl<S, Item, U, St, F> AsyncIterator for WithFlatMap<S, Item, U, St, F>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
     F: FnMut(U) -> St,
-    St: Stream<Item = Result<Item, S::Error>>,
+    St: AsyncIterator<Item = Result<Item, S::Error>>,
 {
     type Item = S::Item;
 
@@ -88,7 +104,7 @@ impl<S, Item, U, St, F> FusedStream for WithFlatMap<S, Item, U, St, F>
 where
     S: FusedStream + Sink<Item>,
     F: FnMut(U) -> St,
-    St: Stream<Item = Result<Item, S::Error>>,
+    St: AsyncIterator<Item = Result<Item, S::Error>>,
 {
     fn is_terminated(&self) -> bool {
         self.sink.is_terminated()
@@ -99,7 +115,7 @@ impl<Si, Item, U, St, F> Sink<U> for WithFlatMap<Si, Item, U, St, F>
 where
     Si: Sink<Item>,
     F: FnMut(U) -> St,
-    St: Stream<Item = Result<Item, Si::Error>>,
+    St: AsyncIterator<Item = Result<Item, Si::Error>>,
 {
     type Error = Si::Error;
 

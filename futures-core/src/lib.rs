@@ -1,6 +1,7 @@
 //! Core traits and types for asynchronous operations in Rust.
 
 #![no_std]
+#![feature(async_iterator)]
 #![doc(test(
     no_crate_inject,
     attr(
@@ -21,7 +22,7 @@ pub use self::future::{FusedFuture, Future, TryFuture};
 
 pub mod stream;
 #[doc(no_inline)]
-pub use self::stream::{FusedStream, Stream, TryStream};
+pub use self::stream::{FusedStream, TryStream};
 
 #[macro_use]
 pub mod task;

@@ -1,15 +1,15 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::TryFuture;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`try_filter_map`](super::TryStreamExt::try_filter_map)
+    /// AsyncIterator for the [`try_filter_map`](super::TryStreamExt::try_filter_map)
     /// method.
     #[must_use = "streams do nothing unless polled"]
     pub struct TryFilterMap<St, Fut, F> {
@@ -53,7 +53,7 @@ where
     }
 }
 
-impl<St, Fut, F, T> Stream for TryFilterMap<St, Fut, F>
+impl<St, Fut, F, T> AsyncIterator for TryFilterMap<St, Fut, F>
 where
     St: TryStream,
     Fut: TryFuture<Ok = Option<T>, Error = St::Error>,
@@ -61,26 +61,42 @@ where
 {
     type Item = Result<T, St::Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if let Some(p) = this.pending.as_mut().as_pin_mut() {
                 // We have an item in progress, poll that until it's done
-                let res = ready!(p.try_poll(cx));
+                let res = match p.try_poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return PollNext::Pending;
+                    }
+                };
                 this.pending.set(None);
-                let item = res?;
-                if item.is_some() {
-                    break item.map(Ok);
+                match res {
+                    Ok(Some(item)) => return PollNext::Item(Ok(item)),
+                    Ok(None) => {}
+                    Err(e) => return PollNext::Item(Err(e)),
                 }
-            } else if let Some(item) = ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                // No item in progress, but the stream is still going
-                this.pending.set(Some((this.f)(item)));
             } else {
-                // The stream is done
-                break None;
+                match this.stream.as_mut().try_poll_next(cx) {
+                    // No item in progress, but the stream is still going
+                    PollNext::Item(Ok(item)) => this.pending.set(Some((this.f)(item))),
+                    PollNext::Item(Err(e)) => return PollNext::Item(Err(e)),
+                    PollNext::Pending => return PollNext::Pending,
+                    // The stream is done
+                    PollNext::Done => return PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        assert!(this.pending.is_none());
+        this.stream.as_mut().poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

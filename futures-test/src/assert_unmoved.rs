@@ -1,5 +1,6 @@
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::future::{FusedFuture, Future};
-use futures_core::stream::{FusedStream, Stream};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_io::{
     self as io, AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite, IoSlice, IoSliceMut, SeekFrom,
@@ -57,11 +58,15 @@ impl<Fut: FusedFuture> FusedFuture for AssertUnmoved<Fut> {
     }
 }
 
-impl<St: Stream> Stream for AssertUnmoved<St> {
+impl<St: AsyncIterator> AsyncIterator for AssertUnmoved<St> {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         self.poll_with(|s| s.poll_next(cx))
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_with(|s| s.poll_progress(cx))
     }
 }
 

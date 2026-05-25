@@ -1,7 +1,10 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::channel::mpsc;
 use futures::executor::block_on;
-use futures::stream::{abortable, Stream, StreamExt};
-use futures::task::{Context, Poll};
+use futures::stream::{abortable, StreamExt};
+use futures::task::Context;
 use futures::SinkExt;
 use futures_test::task::new_count_waker;
 use std::pin::Pin;
@@ -25,13 +28,13 @@ fn abortable_awakens() {
     let mut cx = Context::from_waker(&waker);
 
     assert_eq!(counter, 0);
-    assert_eq!(Poll::Pending, Pin::new(&mut abortable_rx).poll_next(&mut cx));
+    assert_eq!(PollNext::Pending, Pin::new(&mut abortable_rx).poll_next(&mut cx));
     assert_eq!(counter, 0);
 
     abort_handle.abort();
     assert_eq!(counter, 1);
     assert!(abortable_rx.is_aborted());
-    assert_eq!(Poll::Ready(None), Pin::new(&mut abortable_rx).poll_next(&mut cx));
+    assert_eq!(PollNext::Done, Pin::new(&mut abortable_rx).poll_next(&mut cx));
 }
 
 #[test]

@@ -1,12 +1,13 @@
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`into_stream`](super::TryStreamExt::into_stream) method.
+    /// AsyncIterator for the [`into_stream`](super::TryStreamExt::into_stream) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct IntoStream<St> {
@@ -30,12 +31,16 @@ impl<St: TryStream + FusedStream> FusedStream for IntoStream<St> {
     }
 }
 
-impl<St: TryStream> Stream for IntoStream<St> {
+impl<St: TryStream> AsyncIterator for IntoStream<St> {
     type Item = Result<St::Ok, St::Error>;
 
     #[inline]
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         self.project().stream.try_poll_next(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

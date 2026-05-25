@@ -1,52 +1,98 @@
 use core::pin::Pin;
 use futures_core::task::{Context, Poll};
-use futures_core::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [poll_immediate](poll_immediate()) function.
+    /// AsyncIterator for the [poll_immediate](poll_immediate()) function.
     ///
     /// It will never return [Poll::Pending](core::task::Poll::Pending)
     #[derive(Debug, Clone)]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct PollImmediate<S> {
+    pub struct PollImmediate<S: AsyncIterator> {
         #[pin]
-        stream: Option<S>
+        stream: Option<S>,
+        item: Option<S::Item>,
+        stream_pending: bool,
     }
 }
 
-impl<T, S> Stream for PollImmediate<S>
+impl<T, S> AsyncIterator for PollImmediate<S>
 where
-    S: Stream<Item = T>,
+    S: AsyncIterator<Item = T>,
 {
     type Item = Poll<T>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
+        if let Some(item) = this.item.take() {
+            return PollNext::Item(Poll::Ready(item));
+        }
+
         let stream = match this.stream.as_mut().as_pin_mut() {
             // inner is gone, so we can continue to signal that the stream is closed.
-            None => return Poll::Ready(None),
+            None => return PollNext::Done,
             Some(inner) => inner,
         };
 
         match stream.poll_next(cx) {
-            Poll::Ready(Some(t)) => Poll::Ready(Some(Poll::Ready(t))),
-            Poll::Ready(None) => {
-                this.stream.set(None);
-                Poll::Ready(None)
+            PollNext::Item(t) => {
+                *this.stream_pending = false;
+                PollNext::Item(Poll::Ready(t))
             }
-            Poll::Pending => Poll::Ready(Some(Poll::Pending)),
+            PollNext::Done => {
+                *this.stream_pending = false;
+                this.stream.set(None);
+                PollNext::Done
+            }
+            PollNext::Pending => {
+                *this.stream_pending = true;
+                PollNext::Item(Poll::Pending)
+            }
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.item.is_some() || this.stream.is_none() {
+            return Poll::Ready(());
+        }
+
+        if *this.stream_pending {
+            let stream = this.stream.as_mut().as_pin_mut().unwrap();
+            match stream.poll_next(cx) {
+                PollNext::Item(item) => {
+                    *this.stream_pending = false;
+                    *this.item = Some(item);
+                    Poll::Ready(())
+                }
+                PollNext::Done => {
+                    *this.stream_pending = false;
+                    this.stream.set(None);
+                    Poll::Ready(())
+                }
+                PollNext::Pending => Poll::Pending,
+            }
+        } else {
+            this.stream.as_mut().as_pin_mut().unwrap().poll_progress(cx)
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.as_ref().map_or((0, Some(0)), Stream::size_hint)
+        let item_len = usize::from(self.item.is_some());
+        let (lower, upper) = self.stream.as_ref().map_or((0, Some(0)), AsyncIterator::size_hint);
+        let lower = lower.saturating_add(item_len);
+        let upper = match upper {
+            Some(x) => x.checked_add(item_len),
+            None => None,
+        };
+        (lower, upper)
     }
 }
 
-impl<S: Stream> super::FusedStream for PollImmediate<S> {
+impl<S: AsyncIterator> super::FusedStream for PollImmediate<S> {
     fn is_terminated(&self) -> bool {
-        self.stream.is_none()
+        self.stream.is_none() && self.item.is_none()
     }
 }
 
@@ -75,6 +121,10 @@ impl<S: Stream> super::FusedStream for PollImmediate<S> {
 /// assert_eq!(p.next().await, None);
 /// # });
 /// ```
-pub fn poll_immediate<S: Stream>(s: S) -> PollImmediate<S> {
-    super::assert_stream::<Poll<S::Item>, PollImmediate<S>>(PollImmediate { stream: Some(s) })
+pub fn poll_immediate<S: AsyncIterator>(s: S) -> PollImmediate<S> {
+    super::assert_stream::<Poll<S::Item>, PollImmediate<S>>(PollImmediate {
+        stream: Some(s),
+        item: None,
+        stream_pending: false,
+    })
 }

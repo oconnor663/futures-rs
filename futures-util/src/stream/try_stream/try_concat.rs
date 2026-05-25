@@ -1,6 +1,6 @@
 use core::pin::Pin;
+use core::async_iter::PollNext;
 use futures_core::future::Future;
-use futures_core::ready;
 use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
@@ -36,16 +36,19 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
-        Poll::Ready(Ok(loop {
-            if let Some(x) = ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                if let Some(a) = this.accum {
-                    a.extend(x)
-                } else {
-                    *this.accum = Some(x)
+        loop {
+            match this.stream.as_mut().try_poll_next(cx) {
+                PollNext::Item(Ok(x)) => {
+                    if let Some(a) = this.accum {
+                        a.extend(x)
+                    } else {
+                        *this.accum = Some(x)
+                    }
                 }
-            } else {
-                break this.accum.take().unwrap_or_default();
+                PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(Ok(this.accum.take().unwrap_or_default())),
             }
-        }))
+        }
     }
 }

@@ -78,8 +78,9 @@
 // happens-before semantics required for the acquire / release semantics used
 // by the queue structure.
 
+use core::async_iter::{AsyncIterator, PollNext};
 use core::future::Future;
-use futures_core::stream::{FusedStream, Stream};
+use futures_core::stream::FusedStream;
 use futures_core::task::__internal::AtomicWaker;
 use futures_core::task::{Context, Poll, Waker};
 use futures_core::FusedFuture;
@@ -1123,17 +1124,20 @@ impl<T> FusedStream for Receiver<T> {
     }
 }
 
-impl<T> Stream for Receiver<T> {
+impl<T> AsyncIterator for Receiver<T> {
     type Item = T;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<T> {
         // Try to read a message off of the message queue.
         match self.next_message() {
             Poll::Ready(msg) => {
                 if msg.is_none() {
                     self.inner = None;
                 }
-                Poll::Ready(msg)
+                match msg {
+                    Some(msg) => PollNext::Item(msg),
+                    None => PollNext::Done,
+                }
             }
             Poll::Pending => {
                 // There are no messages to read, in this case, park.
@@ -1141,9 +1145,17 @@ impl<T> Stream for Receiver<T> {
                 // Check queue again after parking to prevent race condition:
                 // a message could be added to the queue after previous `next_message`
                 // before `register` call.
-                self.next_message()
+                match self.next_message() {
+                    Poll::Ready(Some(msg)) => PollNext::Item(msg),
+                    Poll::Ready(None) => PollNext::Done,
+                    Poll::Pending => PollNext::Pending,
+                }
             }
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1156,7 +1168,7 @@ impl<T> Stream for Receiver<T> {
 }
 
 impl<St: ?Sized + Unpin> Unpin for Recv<'_, St> {}
-impl<'a, St: ?Sized + Stream + Unpin> Recv<'a, St> {
+impl<'a, St: ?Sized + AsyncIterator + Unpin> Recv<'a, St> {
     fn new(stream: &'a mut St) -> Self {
         Self { stream }
     }
@@ -1168,14 +1180,14 @@ impl<St: ?Sized + FusedStream + Unpin> FusedFuture for Recv<'_, St> {
     }
 }
 
-impl<St: ?Sized + Stream + Unpin> Future for Recv<'_, St> {
+impl<St: ?Sized + AsyncIterator + Unpin> Future for Recv<'_, St> {
     type Output = Result<St::Item, RecvError>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match Pin::new(&mut self.stream).poll_next(cx) {
-            Poll::Ready(Some(msg)) => Poll::Ready(Ok(msg)),
-            Poll::Ready(None) => Poll::Ready(Err(RecvError)),
-            Poll::Pending => Poll::Pending,
+            PollNext::Item(msg) => Poll::Ready(Ok(msg)),
+            PollNext::Done => Poll::Ready(Err(RecvError)),
+            PollNext::Pending => Poll::Pending,
         }
     }
 }
@@ -1317,17 +1329,20 @@ impl<T> FusedStream for UnboundedReceiver<T> {
     }
 }
 
-impl<T> Stream for UnboundedReceiver<T> {
+impl<T> AsyncIterator for UnboundedReceiver<T> {
     type Item = T;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<T> {
         // Try to read a message off of the message queue.
         match self.next_message() {
             Poll::Ready(msg) => {
                 if msg.is_none() {
                     self.inner = None;
                 }
-                Poll::Ready(msg)
+                match msg {
+                    Some(msg) => PollNext::Item(msg),
+                    None => PollNext::Done,
+                }
             }
             Poll::Pending => {
                 // There are no messages to read, in this case, park.
@@ -1335,9 +1350,17 @@ impl<T> Stream for UnboundedReceiver<T> {
                 // Check queue again after parking to prevent race condition:
                 // a message could be added to the queue after previous `next_message`
                 // before `register` call.
-                self.next_message()
+                match self.next_message() {
+                    Poll::Ready(Some(msg)) => PollNext::Item(msg),
+                    Poll::Ready(None) => PollNext::Done,
+                    Poll::Pending => PollNext::Pending,
+                }
             }
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

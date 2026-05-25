@@ -3,7 +3,8 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use futures_core::future::Future;
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::AsyncIterator;
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
@@ -62,10 +63,10 @@ where
     }
 }
 
-// Forwarding impl of Stream from the underlying sink
-impl<S, Item, U, Fut, F> Stream for With<S, Item, U, Fut, F>
+// Forwarding impl of AsyncIterator from the underlying sink
+impl<S, Item, U, Fut, F> AsyncIterator for With<S, Item, U, Fut, F>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
     F: FnMut(U) -> Fut,
     Fut: Future,
 {

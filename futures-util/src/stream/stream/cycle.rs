@@ -1,11 +1,11 @@
 use core::pin::Pin;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`cycle`](super::StreamExt::cycle) method.
+    /// AsyncIterator for the [`cycle`](super::StreamExt::cycle) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct Cycle<St> {
@@ -17,29 +17,33 @@ pin_project! {
 
 impl<St> Cycle<St>
 where
-    St: Clone + Stream,
+    St: Clone + AsyncIterator,
 {
     pub(super) fn new(stream: St) -> Self {
         Self { orig: stream.clone(), stream }
     }
 }
 
-impl<St> Stream for Cycle<St>
+impl<St> AsyncIterator for Cycle<St>
 where
-    St: Clone + Stream,
+    St: Clone + AsyncIterator,
 {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
-        match ready!(this.stream.as_mut().poll_next(cx)) {
-            None => {
+        match this.stream.as_mut().poll_next(cx) {
+            PollNext::Done => {
                 this.stream.set(this.orig.clone());
                 this.stream.poll_next(cx)
             }
-            item => Poll::Ready(item),
+            item => item,
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -54,7 +58,7 @@ where
 
 impl<St> FusedStream for Cycle<St>
 where
-    St: Clone + Stream,
+    St: Clone + AsyncIterator,
 {
     fn is_terminated(&self) -> bool {
         // the cycle stream is either empty or infinite

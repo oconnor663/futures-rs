@@ -1,10 +1,11 @@
+#![feature(async_iterator)]
+use core::async_iter::{AsyncIterator, PollNext};
 use core::pin::Pin;
 use std::convert::Infallible;
 
 use futures::{
     stream::{self, repeat, Repeat, StreamExt, TryStreamExt},
     task::Poll,
-    Stream,
 };
 use futures_executor::block_on;
 use futures_task::Context;
@@ -18,7 +19,7 @@ fn try_filter_map_after_err() {
         .try_filter_map(|v| async move { Err::<Option<()>, _>(v) })
         .filter_map(|r| async move { r.ok() })
         .boxed();
-    assert_eq!(Poll::Ready(None), s.poll_next_unpin(cx));
+    assert_eq!(PollNext::Done, s.poll_next_unpin(cx));
 }
 
 #[test]
@@ -29,7 +30,7 @@ fn try_skip_while_after_err() {
         .try_skip_while(|_| async move { Err::<_, ()>(()) })
         .filter_map(|r| async move { r.ok() })
         .boxed();
-    assert_eq!(Poll::Ready(None), s.poll_next_unpin(cx));
+    assert_eq!(PollNext::Done, s.poll_next_unpin(cx));
 }
 
 #[test]
@@ -40,7 +41,7 @@ fn try_take_while_after_err() {
         .try_take_while(|_| async move { Err::<_, ()>(()) })
         .filter_map(|r| async move { r.ok() })
         .boxed();
-    assert_eq!(Poll::Ready(None), s.poll_next_unpin(cx));
+    assert_eq!(PollNext::Done, s.poll_next_unpin(cx));
 }
 
 #[test]
@@ -88,18 +89,22 @@ fn try_flatten_unordered() {
         polled: usize,
     }
 
-    impl Stream for ErrorStream {
+    impl AsyncIterator for ErrorStream {
         type Item = Result<Repeat<Result<(), ()>>, ()>;
 
-        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
             if self.polled > self.error_after {
                 panic!("Polled after error");
             } else {
                 let out =
                     if self.polled == self.error_after { Err(()) } else { Ok(repeat(Ok(()))) };
                 self.polled += 1;
-                Poll::Ready(Some(out))
+                PollNext::Item(out)
             }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
         }
     }
 

@@ -1,12 +1,13 @@
+#![cfg_attr(feature = "compat", feature(async_iterator))]
 #![cfg(feature = "compat")]
 #![allow(dead_code)]
 
 //! Assert Send/Sync/Unpin for all public types.
 
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::{
     future::Future,
     sink::Sink,
-    stream::Stream,
     task::{Context, Poll},
 };
 use static_assertions::{assert_impl_all as assert_impl, assert_not_impl_all as assert_not_impl};
@@ -32,20 +33,23 @@ impl<T> Future for PinnedFuture<T> {
 }
 type PinnedTryFuture<T = PhantomPinned, E = PhantomPinned> = PinnedFuture<Result<T, E>>;
 
-type LocalStream<T = *const ()> = Pin<Box<dyn Stream<Item = T>>>;
+type LocalStream<T = *const ()> = Pin<Box<dyn AsyncIterator<Item = T>>>;
 type LocalTryStream<T = *const (), E = *const ()> = LocalStream<Result<T, E>>;
-type SendStream<T = *const ()> = Pin<Box<dyn Stream<Item = T> + Send>>;
+type SendStream<T = *const ()> = Pin<Box<dyn AsyncIterator<Item = T> + Send>>;
 type SendTryStream<T = *const (), E = *const ()> = SendStream<Result<T, E>>;
-type SyncStream<T = *const ()> = Pin<Box<dyn Stream<Item = T> + Sync>>;
+type SyncStream<T = *const ()> = Pin<Box<dyn AsyncIterator<Item = T> + Sync>>;
 type SyncTryStream<T = *const (), E = *const ()> = SyncStream<Result<T, E>>;
-type SendSyncStream<T = *const ()> = Pin<Box<dyn Stream<Item = T> + Send + Sync>>;
+type SendSyncStream<T = *const ()> = Pin<Box<dyn AsyncIterator<Item = T> + Send + Sync>>;
 type SendSyncTryStream<T = *const (), E = *const ()> = SendSyncStream<Result<T, E>>;
 type UnpinStream<T = PhantomPinned> = LocalStream<T>;
 type UnpinTryStream<T = PhantomPinned, E = PhantomPinned> = UnpinStream<Result<T, E>>;
 struct PinnedStream<T = PhantomPinned>(PhantomPinned, PhantomData<T>);
-impl<T> Stream for PinnedStream<T> {
+impl<T> AsyncIterator for PinnedStream<T> {
     type Item = T;
-    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+        unimplemented!()
+    }
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
         unimplemented!()
     }
 }
@@ -344,12 +348,14 @@ mod future {
     assert_impl!(IntoFuture<UnpinFuture>: Unpin);
     assert_not_impl!(IntoFuture<PinnedFuture>: Unpin);
 
-    assert_impl!(IntoStream<SendFuture>: Send);
-    assert_not_impl!(IntoStream<LocalFuture>: Send);
-    assert_impl!(IntoStream<SyncFuture>: Sync);
-    assert_not_impl!(IntoStream<LocalFuture>: Sync);
-    assert_impl!(IntoStream<UnpinFuture>: Unpin);
-    assert_not_impl!(IntoStream<PinnedFuture>: Unpin);
+    assert_impl!(IntoStream<SendFuture<()>>: Send);
+    assert_not_impl!(IntoStream<SendFuture>: Send);
+    assert_not_impl!(IntoStream<LocalFuture<()>>: Send);
+    assert_impl!(IntoStream<SyncFuture<()>>: Sync);
+    assert_not_impl!(IntoStream<SyncFuture>: Sync);
+    assert_not_impl!(IntoStream<LocalFuture<()>>: Sync);
+    assert_impl!(IntoStream<UnpinFuture<()>>: Unpin);
+    assert_not_impl!(IntoStream<PinnedFuture<()>>: Unpin);
 
     assert_impl!(Join<SendFuture<()>, SendFuture<()>>: Send);
     assert_not_impl!(Join<SendFuture<()>, SendFuture>: Send);
@@ -476,12 +482,14 @@ mod future {
     assert_not_impl!(PollFn<*const ()>: Sync);
     assert_impl!(PollFn<PhantomPinned>: Unpin);
 
-    assert_impl!(PollImmediate<SendStream>: Send);
-    assert_not_impl!(PollImmediate<LocalStream<()>>: Send);
-    assert_impl!(PollImmediate<SyncStream>: Sync);
-    assert_not_impl!(PollImmediate<LocalStream<()>>: Sync);
-    assert_impl!(PollImmediate<UnpinStream>: Unpin);
-    assert_not_impl!(PollImmediate<PinnedStream>: Unpin);
+    assert_impl!(PollImmediate<SendFuture<()>>: Send);
+    assert_not_impl!(PollImmediate<SendFuture>: Send);
+    assert_not_impl!(PollImmediate<LocalFuture<()>>: Send);
+    assert_impl!(PollImmediate<SyncFuture<()>>: Sync);
+    assert_not_impl!(PollImmediate<SyncFuture>: Sync);
+    assert_not_impl!(PollImmediate<LocalFuture<()>>: Sync);
+    assert_impl!(PollImmediate<UnpinFuture>: Unpin);
+    assert_not_impl!(PollImmediate<PinnedFuture>: Unpin);
 
     assert_impl!(Ready<()>: Send);
     assert_not_impl!(Ready<*const ()>: Send);
@@ -1112,14 +1120,15 @@ mod stream {
     assert_not_impl!(AndThen<PhantomPinned, (), ()>: Unpin);
     assert_not_impl!(AndThen<(), PhantomPinned, ()>: Unpin);
 
-    assert_impl!(BufferUnordered<SendStream<()>>: Send);
-    assert_not_impl!(BufferUnordered<SendStream>: Send);
-    assert_not_impl!(BufferUnordered<LocalStream>: Send);
-    assert_impl!(BufferUnordered<SyncStream<()>>: Sync);
-    assert_not_impl!(BufferUnordered<SyncStream>: Sync);
-    assert_not_impl!(BufferUnordered<LocalStream>: Sync);
-    assert_impl!(BufferUnordered<UnpinStream>: Unpin);
-    assert_not_impl!(BufferUnordered<PinnedStream>: Unpin);
+    assert_impl!(BufferUnordered<SendStream<SendFuture<()>>>: Send);
+    assert_not_impl!(BufferUnordered<SendStream<SendFuture>>: Send);
+    assert_not_impl!(BufferUnordered<SendStream<LocalFuture<()>>>: Send);
+    assert_not_impl!(BufferUnordered<LocalStream<SendFuture<()>>>: Send);
+    assert_impl!(BufferUnordered<SyncStream<SendSyncFuture<()>>>: Sync);
+    assert_not_impl!(BufferUnordered<SyncStream<SyncFuture<()>>>: Sync);
+    assert_not_impl!(BufferUnordered<LocalStream<SendSyncFuture<()>>>: Sync);
+    assert_impl!(BufferUnordered<UnpinStream<UnpinFuture<()>>>: Unpin);
+    assert_not_impl!(BufferUnordered<PinnedStream<PinnedFuture<()>>>: Unpin);
 
     assert_impl!(Buffered<SendStream<SendFuture<()>>>: Send);
     assert_not_impl!(Buffered<SendStream<SendFuture>>: Send);
@@ -1276,16 +1285,16 @@ mod stream {
     assert_not_impl!(ForEach<PhantomPinned, (), ()>: Unpin);
     assert_not_impl!(ForEach<(), PhantomPinned, ()>: Unpin);
 
-    assert_impl!(ForEachConcurrent<(), (), ()>: Send);
-    assert_not_impl!(ForEachConcurrent<*const (), (), ()>: Send);
-    assert_not_impl!(ForEachConcurrent<(), *const (), ()>: Send);
-    assert_not_impl!(ForEachConcurrent<(), (), *const ()>: Send);
-    assert_impl!(ForEachConcurrent<(), (), ()>: Sync);
-    assert_not_impl!(ForEachConcurrent<*const (), (), ()>: Sync);
-    assert_not_impl!(ForEachConcurrent<(), *const (), ()>: Sync);
-    assert_not_impl!(ForEachConcurrent<(), (), *const ()>: Sync);
-    assert_impl!(ForEachConcurrent<(), PhantomPinned, PhantomPinned>: Unpin);
-    assert_not_impl!(ForEachConcurrent<PhantomPinned, (), ()>: Unpin);
+    assert_impl!(ForEachConcurrent<(), SendFuture<()>, ()>: Send);
+    assert_not_impl!(ForEachConcurrent<*const (), SendFuture<()>, ()>: Send);
+    assert_not_impl!(ForEachConcurrent<(), LocalFuture<()>, ()>: Send);
+    assert_not_impl!(ForEachConcurrent<(), SendFuture<()>, *const ()>: Send);
+    assert_impl!(ForEachConcurrent<(), SendSyncFuture<()>, ()>: Sync);
+    assert_not_impl!(ForEachConcurrent<*const (), SendSyncFuture<()>, ()>: Sync);
+    assert_not_impl!(ForEachConcurrent<(), SendFuture<()>, ()>: Sync);
+    assert_not_impl!(ForEachConcurrent<(), SendSyncFuture<()>, *const ()>: Sync);
+    assert_impl!(ForEachConcurrent<(), UnpinFuture<()>, PhantomPinned>: Unpin);
+    assert_not_impl!(ForEachConcurrent<PhantomPinned, UnpinFuture<()>, ()>: Unpin);
 
     assert_impl!(Forward<SendTryStream<()>, ()>: Send);
     assert_not_impl!(Forward<SendTryStream, ()>: Send);
@@ -1315,11 +1324,13 @@ mod stream {
     assert_not_impl!(FuturesOrdered<SendSyncFuture>: Sync);
     assert_impl!(FuturesOrdered<PinnedFuture>: Unpin);
 
-    assert_impl!(FuturesUnordered<()>: Send);
-    assert_not_impl!(FuturesUnordered<*const ()>: Send);
-    assert_impl!(FuturesUnordered<()>: Sync);
-    assert_not_impl!(FuturesUnordered<*const ()>: Sync);
-    assert_impl!(FuturesUnordered<PhantomPinned>: Unpin);
+    assert_impl!(FuturesUnordered<SendFuture<()>>: Send);
+    assert_not_impl!(FuturesUnordered<SendFuture>: Send);
+    assert_not_impl!(FuturesUnordered<LocalFuture<()>>: Send);
+    assert_impl!(FuturesUnordered<SendSyncFuture<()>>: Sync);
+    assert_not_impl!(FuturesUnordered<SendFuture<()>>: Sync);
+    assert_not_impl!(FuturesUnordered<SendSyncFuture>: Sync);
+    assert_impl!(FuturesUnordered<PinnedFuture<()>>: Unpin);
 
     assert_impl!(Inspect<(), ()>: Send);
     assert_not_impl!(Inspect<*const (), ()>: Send);
@@ -1423,12 +1434,14 @@ mod stream {
     assert_not_impl!(NextIfEq<'_, LocalStream<()>, ()>: Send);
     assert_impl!(NextIfEq<'_, PinnedStream, PhantomPinned>: Unpin);
 
-    assert_impl!(Once<()>: Send);
-    assert_not_impl!(Once<*const ()>: Send);
-    assert_impl!(Once<()>: Sync);
-    assert_not_impl!(Once<*const ()>: Sync);
-    assert_impl!(Once<()>: Unpin);
-    assert_not_impl!(Once<PhantomPinned>: Unpin);
+    assert_impl!(Once<SendFuture<()>>: Send);
+    assert_not_impl!(Once<SendFuture>: Send);
+    assert_not_impl!(Once<LocalFuture<()>>: Send);
+    assert_impl!(Once<SyncFuture<()>>: Sync);
+    assert_not_impl!(Once<SyncFuture>: Sync);
+    assert_not_impl!(Once<LocalFuture<()>>: Sync);
+    assert_impl!(Once<UnpinFuture<()>>: Unpin);
+    assert_not_impl!(Once<PinnedFuture<()>>: Unpin);
 
     assert_impl!(OrElse<(), (), ()>: Send);
     assert_not_impl!(OrElse<*const (), (), ()>: Send);
@@ -1479,18 +1492,20 @@ mod stream {
     assert_not_impl!(PollFn<*const ()>: Sync);
     assert_impl!(PollFn<PhantomPinned>: Unpin);
 
-    assert_impl!(PollImmediate<SendStream>: Send);
+    assert_impl!(PollImmediate<SendStream<()>>: Send);
+    assert_not_impl!(PollImmediate<SendStream>: Send);
     assert_not_impl!(PollImmediate<LocalStream<()>>: Send);
-    assert_impl!(PollImmediate<SyncStream>: Sync);
+    assert_impl!(PollImmediate<SyncStream<()>>: Sync);
+    assert_not_impl!(PollImmediate<SyncStream>: Sync);
     assert_not_impl!(PollImmediate<LocalStream<()>>: Sync);
     assert_impl!(PollImmediate<UnpinStream>: Unpin);
     assert_not_impl!(PollImmediate<PinnedStream>: Unpin);
 
     assert_impl!(ReadyChunks<SendStream<()>>: Send);
-    assert_impl!(ReadyChunks<SendStream>: Send);
+    assert_not_impl!(ReadyChunks<SendStream>: Send);
     assert_not_impl!(ReadyChunks<LocalStream>: Send);
     assert_impl!(ReadyChunks<SyncStream<()>>: Sync);
-    assert_impl!(ReadyChunks<SyncStream>: Sync);
+    assert_not_impl!(ReadyChunks<SyncStream>: Sync);
     assert_not_impl!(ReadyChunks<LocalStream>: Sync);
     assert_impl!(ReadyChunks<UnpinStream>: Unpin);
     assert_not_impl!(ReadyChunks<PinnedStream>: Unpin);
@@ -1531,27 +1546,27 @@ mod stream {
     assert_not_impl!(Scan<PinnedStream, (), (), ()>: Unpin);
     assert_not_impl!(Scan<UnpinStream, (), PhantomPinned, ()>: Unpin);
 
-    assert_impl!(Select<(), ()>: Send);
-    assert_not_impl!(Select<*const (), ()>: Send);
-    assert_not_impl!(Select<(), *const ()>: Send);
-    assert_impl!(Select<(), ()>: Sync);
-    assert_not_impl!(Select<*const (), ()>: Sync);
-    assert_not_impl!(Select<(), *const ()>: Sync);
-    assert_impl!(Select<(), ()>: Unpin);
-    assert_not_impl!(Select<PhantomPinned, ()>: Unpin);
-    assert_not_impl!(Select<(), PhantomPinned>: Unpin);
+    assert_impl!(Select<SendStream<()>, SendStream<()>>: Send);
+    assert_not_impl!(Select<LocalStream<()>, SendStream<()>>: Send);
+    assert_not_impl!(Select<SendStream<()>, LocalStream<()>>: Send);
+    assert_impl!(Select<SyncStream<()>, SyncStream<()>>: Sync);
+    assert_not_impl!(Select<LocalStream<()>, SyncStream<()>>: Sync);
+    assert_not_impl!(Select<SyncStream<()>, LocalStream<()>>: Sync);
+    assert_impl!(Select<UnpinStream, UnpinStream>: Unpin);
+    assert_not_impl!(Select<PinnedStream, UnpinStream>: Unpin);
+    assert_not_impl!(Select<UnpinStream, PinnedStream>: Unpin);
 
-    assert_impl!(SelectAll<()>: Send);
-    assert_not_impl!(SelectAll<*const ()>: Send);
-    assert_impl!(SelectAll<()>: Sync);
-    assert_not_impl!(SelectAll<*const ()>: Sync);
-    assert_impl!(SelectAll<PhantomPinned>: Unpin);
+    assert_impl!(SelectAll<SendStream<()>>: Send);
+    assert_not_impl!(SelectAll<LocalStream<()>>: Send);
+    assert_impl!(SelectAll<SendSyncStream<()>>: Sync);
+    assert_not_impl!(SelectAll<LocalStream<()>>: Sync);
+    assert_impl!(SelectAll<UnpinStream>: Unpin);
 
-    assert_impl!(SelectNextSome<'_, ()>: Send);
-    assert_not_impl!(SelectNextSome<'_, *const ()>: Send);
-    assert_impl!(SelectNextSome<'_, ()>: Sync);
-    assert_not_impl!(SelectNextSome<'_, *const ()>: Sync);
-    assert_impl!(SelectNextSome<'_, PhantomPinned>: Unpin);
+    assert_impl!(SelectNextSome<'_, SendStream<()>>: Send);
+    assert_not_impl!(SelectNextSome<'_, LocalStream<()>>: Send);
+    assert_impl!(SelectNextSome<'_, SyncStream<()>>: Sync);
+    assert_not_impl!(SelectNextSome<'_, LocalStream<()>>: Sync);
+    assert_impl!(SelectNextSome<'_, PinnedStream>: Unpin);
 
     assert_impl!(Skip<()>: Send);
     assert_not_impl!(Skip<*const ()>: Send);
@@ -1640,28 +1655,32 @@ mod stream {
     assert_not_impl!(Then<PinnedStream, (), ()>: Unpin);
     assert_not_impl!(Then<UnpinStream, PhantomPinned, ()>: Unpin);
 
-    assert_impl!(TryBufferUnordered<SendTryStream<()>>: Send);
-    assert_not_impl!(TryBufferUnordered<SendTryStream>: Send);
-    assert_not_impl!(TryBufferUnordered<LocalTryStream>: Send);
-    assert_impl!(TryBufferUnordered<SyncTryStream<()>>: Sync);
-    assert_not_impl!(TryBufferUnordered<SyncTryStream>: Sync);
-    assert_not_impl!(TryBufferUnordered<LocalTryStream>: Sync);
-    assert_impl!(TryBufferUnordered<UnpinTryStream>: Unpin);
-    assert_not_impl!(TryBufferUnordered<PinnedTryStream>: Unpin);
+    assert_impl!(TryBufferUnordered<SendTryStream<SendTryFuture<(), ()>, ()>>: Send);
+    assert_not_impl!(TryBufferUnordered<SendTryStream<SendTryFuture<(), ()>>>: Send);
+    assert_not_impl!(TryBufferUnordered<SendTryStream<LocalTryFuture<(), ()>, ()>>: Send);
+    assert_not_impl!(TryBufferUnordered<LocalTryStream<SendTryFuture<(), ()>, ()>>: Send);
+    assert_impl!(TryBufferUnordered<SyncTryStream<SendSyncTryFuture<(), ()>, ()>>: Sync);
+    assert_not_impl!(TryBufferUnordered<SyncTryStream<SendSyncTryFuture<(), ()>>>: Sync);
+    assert_not_impl!(TryBufferUnordered<SyncTryStream<SendTryFuture<(), ()>, ()>>: Sync);
+    assert_not_impl!(TryBufferUnordered<LocalTryStream<SendSyncTryFuture<(), ()>, ()>>: Sync);
+    assert_impl!(TryBufferUnordered<UnpinTryStream<UnpinTryFuture<(), ()>, ()>>: Unpin);
+    assert_not_impl!(TryBufferUnordered<PinnedTryStream<UnpinTryFuture<(), ()>, ()>>: Unpin);
 
-    assert_impl!(TryBuffered<SendTryStream<SendTryFuture<(), ()>>>: Send);
-    assert_not_impl!(TryBuffered<SendTryStream<SendTryFuture<*const (), ()>>>: Send);
-    assert_not_impl!(TryBuffered<SendTryStream<SendTryFuture<(), *const ()>>>: Send);
-    assert_not_impl!(TryBuffered<SendTryStream<LocalTryFuture<(), ()>>>: Send);
-    assert_not_impl!(TryBuffered<LocalTryStream<SendTryFuture<(), ()>>>: Send);
-    assert_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<(), ()>>>: Sync);
-    assert_not_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<*const (), ()>>>: Sync);
-    assert_not_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<(), *const ()>>>: Sync);
-    assert_not_impl!(TryBuffered<SyncTryStream<SendTryFuture<(), ()>>>: Sync);
-    assert_not_impl!(TryBuffered<SyncTryStream<SyncTryFuture<(), ()>>>: Sync);
-    assert_not_impl!(TryBuffered<LocalTryStream<SendSyncTryFuture<(), ()>>>: Sync);
-    assert_impl!(TryBuffered<UnpinTryStream<PinnedTryFuture>>: Unpin);
-    assert_not_impl!(TryBuffered<PinnedTryStream<UnpinTryFuture>>: Unpin);
+    assert_impl!(TryBuffered<SendTryStream<SendTryFuture<(), ()>, ()>>: Send);
+    assert_not_impl!(TryBuffered<SendTryStream<SendTryFuture<*const (), ()>, ()>>: Send);
+    assert_not_impl!(TryBuffered<SendTryStream<SendTryFuture<(), *const ()>, ()>>: Send);
+    assert_not_impl!(TryBuffered<SendTryStream<SendTryFuture<(), ()>>>: Send);
+    assert_not_impl!(TryBuffered<SendTryStream<LocalTryFuture<(), ()>, ()>>: Send);
+    assert_not_impl!(TryBuffered<LocalTryStream<SendTryFuture<(), ()>, ()>>: Send);
+    assert_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<(), ()>, ()>>: Sync);
+    assert_not_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<*const (), ()>, ()>>: Sync);
+    assert_not_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<(), *const ()>, ()>>: Sync);
+    assert_not_impl!(TryBuffered<SyncTryStream<SendSyncTryFuture<(), ()>>>: Sync);
+    assert_not_impl!(TryBuffered<SyncTryStream<SendTryFuture<(), ()>, ()>>: Sync);
+    assert_not_impl!(TryBuffered<SyncTryStream<SyncTryFuture<(), ()>, ()>>: Sync);
+    assert_not_impl!(TryBuffered<LocalTryStream<SendSyncTryFuture<(), ()>, ()>>: Sync);
+    assert_impl!(TryBuffered<UnpinTryStream<PinnedTryFuture<(), ()>, ()>>: Unpin);
+    assert_not_impl!(TryBuffered<PinnedTryStream<UnpinTryFuture<(), ()>, ()>>: Unpin);
 
     assert_impl!(TryCollect<(), ()>: Send);
     assert_not_impl!(TryCollect<*const (), ()>: Send);
@@ -1743,16 +1762,16 @@ mod stream {
     assert_not_impl!(TryForEach<PhantomPinned, (), ()>: Unpin);
     assert_not_impl!(TryForEach<(), PhantomPinned, ()>: Unpin);
 
-    assert_impl!(TryForEachConcurrent<(), (), ()>: Send);
-    assert_not_impl!(TryForEachConcurrent<*const (), (), ()>: Send);
-    assert_not_impl!(TryForEachConcurrent<(), *const (), ()>: Send);
-    assert_not_impl!(TryForEachConcurrent<(), (), *const ()>: Send);
-    assert_impl!(TryForEachConcurrent<(), (), ()>: Sync);
-    assert_not_impl!(TryForEachConcurrent<*const (), (), ()>: Sync);
-    assert_not_impl!(TryForEachConcurrent<(), *const (), ()>: Sync);
-    assert_not_impl!(TryForEachConcurrent<(), (), *const ()>: Sync);
-    assert_impl!(TryForEachConcurrent<(), PhantomPinned, PhantomPinned>: Unpin);
-    assert_not_impl!(TryForEachConcurrent<PhantomPinned, (), ()>: Unpin);
+    assert_impl!(TryForEachConcurrent<(), SendTryFuture<(), ()>, ()>: Send);
+    assert_not_impl!(TryForEachConcurrent<*const (), SendTryFuture<(), ()>, ()>: Send);
+    assert_not_impl!(TryForEachConcurrent<(), LocalTryFuture<(), ()>, ()>: Send);
+    assert_not_impl!(TryForEachConcurrent<(), SendTryFuture<(), ()>, *const ()>: Send);
+    assert_impl!(TryForEachConcurrent<(), SendSyncTryFuture<(), ()>, ()>: Sync);
+    assert_not_impl!(TryForEachConcurrent<*const (), SendSyncTryFuture<(), ()>, ()>: Sync);
+    assert_not_impl!(TryForEachConcurrent<(), SendTryFuture<(), ()>, ()>: Sync);
+    assert_not_impl!(TryForEachConcurrent<(), SendSyncTryFuture<(), ()>, *const ()>: Sync);
+    assert_impl!(TryForEachConcurrent<(), UnpinTryFuture<(), ()>, PhantomPinned>: Unpin);
+    assert_not_impl!(TryForEachConcurrent<PhantomPinned, UnpinTryFuture<(), ()>, ()>: Unpin);
 
     assert_impl!(TryNext<'_, ()>: Send);
     assert_not_impl!(TryNext<'_, *const ()>: Send);
@@ -1836,38 +1855,38 @@ mod stream {
     assert_not_impl!(Zip<UnpinStream, PinnedStream>: Unpin);
     assert_not_impl!(Zip<PinnedStream, UnpinStream>: Unpin);
 
-    assert_impl!(futures_unordered::Iter<'_, ()>: Send);
-    assert_not_impl!(futures_unordered::Iter<'_, *const ()>: Send);
-    assert_impl!(futures_unordered::Iter<'_, ()>: Sync);
-    assert_not_impl!(futures_unordered::Iter<'_, *const ()>: Sync);
-    assert_impl!(futures_unordered::Iter<'_, ()>: Unpin);
+    assert_impl!(futures_unordered::Iter<'_, SendSyncFuture<()>>: Send);
+    assert_not_impl!(futures_unordered::Iter<'_, LocalFuture<()>>: Send);
+    assert_impl!(futures_unordered::Iter<'_, SendSyncFuture<()>>: Sync);
+    assert_not_impl!(futures_unordered::Iter<'_, LocalFuture<()>>: Sync);
+    assert_impl!(futures_unordered::Iter<'_, UnpinFuture<()>>: Unpin);
     // The definition of futures_unordered::Iter has `Fut: Unpin` bounds.
     // assert_not_impl!(futures_unordered::Iter<'_, PhantomPinned>: Unpin);
 
-    assert_impl!(futures_unordered::IterMut<'_, ()>: Send);
-    assert_not_impl!(futures_unordered::IterMut<'_, *const ()>: Send);
-    assert_impl!(futures_unordered::IterMut<'_, ()>: Sync);
-    assert_not_impl!(futures_unordered::IterMut<'_, *const ()>: Sync);
-    assert_impl!(futures_unordered::IterMut<'_, ()>: Unpin);
+    assert_impl!(futures_unordered::IterMut<'_, SendSyncFuture<()>>: Send);
+    assert_not_impl!(futures_unordered::IterMut<'_, LocalFuture<()>>: Send);
+    assert_impl!(futures_unordered::IterMut<'_, SendSyncFuture<()>>: Sync);
+    assert_not_impl!(futures_unordered::IterMut<'_, LocalFuture<()>>: Sync);
+    assert_impl!(futures_unordered::IterMut<'_, UnpinFuture<()>>: Unpin);
     // The definition of futures_unordered::IterMut has `Fut: Unpin` bounds.
     // assert_not_impl!(futures_unordered::IterMut<'_, PhantomPinned>: Unpin);
 
-    assert_impl!(futures_unordered::IterPinMut<'_, ()>: Send);
-    assert_not_impl!(futures_unordered::IterPinMut<'_, *const ()>: Send);
-    assert_impl!(futures_unordered::IterPinMut<'_, ()>: Sync);
-    assert_not_impl!(futures_unordered::IterPinMut<'_, *const ()>: Sync);
-    assert_impl!(futures_unordered::IterPinMut<'_, PhantomPinned>: Unpin);
+    assert_impl!(futures_unordered::IterPinMut<'_, SendSyncFuture<()>>: Send);
+    assert_not_impl!(futures_unordered::IterPinMut<'_, LocalFuture<()>>: Send);
+    assert_impl!(futures_unordered::IterPinMut<'_, SendSyncFuture<()>>: Sync);
+    assert_not_impl!(futures_unordered::IterPinMut<'_, LocalFuture<()>>: Sync);
+    assert_impl!(futures_unordered::IterPinMut<'_, PinnedFuture<()>>: Unpin);
 
-    assert_impl!(futures_unordered::IterPinRef<'_, ()>: Send);
-    assert_not_impl!(futures_unordered::IterPinRef<'_, *const ()>: Send);
-    assert_impl!(futures_unordered::IterPinRef<'_, ()>: Sync);
-    assert_not_impl!(futures_unordered::IterPinRef<'_, *const ()>: Sync);
-    assert_impl!(futures_unordered::IterPinRef<'_, PhantomPinned>: Unpin);
+    assert_impl!(futures_unordered::IterPinRef<'_, SendSyncFuture<()>>: Send);
+    assert_not_impl!(futures_unordered::IterPinRef<'_, LocalFuture<()>>: Send);
+    assert_impl!(futures_unordered::IterPinRef<'_, SendSyncFuture<()>>: Sync);
+    assert_not_impl!(futures_unordered::IterPinRef<'_, LocalFuture<()>>: Sync);
+    assert_impl!(futures_unordered::IterPinRef<'_, PinnedFuture<()>>: Unpin);
 
-    assert_impl!(futures_unordered::IntoIter<()>: Send);
-    assert_not_impl!(futures_unordered::IntoIter<*const ()>: Send);
-    assert_impl!(futures_unordered::IntoIter<()>: Sync);
-    assert_not_impl!(futures_unordered::IntoIter<*const ()>: Sync);
+    assert_impl!(futures_unordered::IntoIter<SendFuture<()>>: Send);
+    assert_not_impl!(futures_unordered::IntoIter<LocalFuture<()>>: Send);
+    assert_impl!(futures_unordered::IntoIter<SendSyncFuture<()>>: Sync);
+    assert_not_impl!(futures_unordered::IntoIter<SendFuture<()>>: Sync);
     // The definition of futures_unordered::IntoIter has `Fut: Unpin` bounds.
     // assert_not_impl!(futures_unordered::IntoIter<PhantomPinned>: Unpin);
 }

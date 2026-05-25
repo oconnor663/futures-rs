@@ -1,3 +1,6 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::PollNext;
 use futures::channel::mpsc;
 use futures::executor::block_on;
 use futures::future::Future;
@@ -193,8 +196,10 @@ fn stress_try_send_as_receiver_closes() {
         fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             // Poll the test channel, if one is present.
             if let Some(rx) = &mut self.test_rx {
-                if let Poll::Ready(v) = rx.poll_next_unpin(cx) {
-                    let _ = v.expect("test finished unexpectedly!");
+                match rx.poll_next_unpin(cx) {
+                    PollNext::Item(_) => {}
+                    PollNext::Done => panic!("test finished unexpectedly!"),
+                    PollNext::Pending => {}
                 }
                 self.countdown -= 1;
                 // Busy-poll until the countdown is finished.
@@ -202,13 +207,13 @@ fn stress_try_send_as_receiver_closes() {
             }
             // Accept any newly submitted MPSC channels for testing.
             match self.command_rx.poll_next_unpin(cx) {
-                Poll::Ready(Some(TestRx { rx, poll_count })) => {
+                PollNext::Item(TestRx { rx, poll_count }) => {
                     self.test_rx = Some(rx);
                     self.countdown = poll_count;
                     cx.waker().wake_by_ref();
                 }
-                Poll::Ready(None) => return Poll::Ready(()),
-                Poll::Pending => {}
+                PollNext::Done => return Poll::Ready(()),
+                PollNext::Pending => {}
             }
             if self.countdown == 0 {
                 // Countdown complete -- drop the Receiver.

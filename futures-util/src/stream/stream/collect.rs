@@ -1,8 +1,8 @@
 use core::mem;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -17,7 +17,7 @@ pin_project! {
     }
 }
 
-impl<St: Stream, C: Default> Collect<St, C> {
+impl<St: AsyncIterator, C: Default> Collect<St, C> {
     fn finish(self: Pin<&mut Self>) -> C {
         mem::take(self.project().collection)
     }
@@ -39,7 +39,7 @@ where
 
 impl<St, C> Future for Collect<St, C>
 where
-    St: Stream,
+    St: AsyncIterator,
     C: Default + Extend<St::Item>,
 {
     type Output = C;
@@ -47,9 +47,10 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<C> {
         let mut this = self.as_mut().project();
         loop {
-            match ready!(this.stream.as_mut().poll_next(cx)) {
-                Some(e) => this.collection.extend(Some(e)),
-                None => return Poll::Ready(self.finish()),
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(e) => this.collection.extend(Some(e)),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(self.finish()),
             }
         }
     }

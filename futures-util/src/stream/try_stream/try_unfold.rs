@@ -2,8 +2,7 @@ use super::assert_stream;
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::TryFuture;
-use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -65,7 +64,7 @@ where
 }
 
 pin_project! {
-    /// Stream for the [`try_unfold`] function.
+    /// AsyncIterator for the [`try_unfold`] function.
     #[must_use = "streams do nothing unless polled"]
     pub struct TryUnfold<T, F, Fut> {
         f: F,
@@ -85,14 +84,14 @@ where
     }
 }
 
-impl<T, F, Fut, Item> Stream for TryUnfold<T, F, Fut>
+impl<T, F, Fut, Item> AsyncIterator for TryUnfold<T, F, Fut>
 where
     F: FnMut(T) -> Fut,
     Fut: TryFuture<Ok = Option<(Item, T)>>,
 {
     type Item = Result<Item, Fut::Error>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
         if let Some(state) = this.state.take() {
@@ -102,21 +101,30 @@ where
         match this.fut.as_mut().as_pin_mut() {
             None => {
                 // The future previously errored
-                Poll::Ready(None)
+                PollNext::Done
             }
             Some(future) => {
-                let step = ready!(future.try_poll(cx));
+                let step = match future.try_poll(cx) {
+                    Poll::Ready(step) => step,
+                    Poll::Pending => return PollNext::Pending,
+                };
                 this.fut.set(None);
 
                 match step {
                     Ok(Some((item, next_state))) => {
                         *this.state = Some(next_state);
-                        Poll::Ready(Some(Ok(item)))
+                        PollNext::Item(Ok(item))
                     }
-                    Ok(None) => Poll::Ready(None),
-                    Err(e) => Poll::Ready(Some(Err(e))),
+                    Ok(None) => PollNext::Done,
+                    Err(e) => PollNext::Item(Err(e)),
                 }
             }
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.fut.is_none());
+        Poll::Ready(())
     }
 }

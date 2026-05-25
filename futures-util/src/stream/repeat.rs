@@ -1,9 +1,10 @@
 use super::assert_stream;
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 
-/// Stream for the [`repeat`] function.
+/// AsyncIterator for the [`repeat`] function.
 #[derive(Debug, Clone)]
 #[must_use = "streams do nothing unless polled"]
 pub struct Repeat<T> {
@@ -33,14 +34,18 @@ where
 
 impl<T> Unpin for Repeat<T> {}
 
-impl<T> Stream for Repeat<T>
+impl<T> AsyncIterator for Repeat<T>
 where
     T: Clone,
 {
     type Item = T;
 
-    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(Some(self.item.clone()))
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+        PollNext::Item(self.item.clone())
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

@@ -1,8 +1,7 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -36,7 +35,7 @@ where
 
 impl<St, Fut, T, F> Fold<St, Fut, T, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(T, St::Item) -> Fut,
     Fut: Future<Output = T>,
 {
@@ -47,7 +46,7 @@ where
 
 impl<St, Fut, T, F> FusedFuture for Fold<St, Fut, T, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(T, St::Item) -> Fut,
     Fut: Future<Output = T>,
 {
@@ -58,7 +57,7 @@ where
 
 impl<St, Fut, T, F> Future for Fold<St, Fut, T, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(T, St::Item) -> Fut,
     Fut: Future<Output = T>,
 {
@@ -66,23 +65,31 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         let mut this = self.project();
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
                 // we're currently processing a future to produce a new accum value
-                *this.accum = Some(ready!(fut.poll(cx)));
+                match fut.poll(cx) {
+                    Poll::Ready(accum) => *this.accum = Some(accum),
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                }
                 this.future.set(None);
             } else if this.accum.is_some() {
                 // we're waiting on a new item from the stream
-                let res = ready!(this.stream.as_mut().poll_next(cx));
                 let a = this.accum.take().unwrap();
-                if let Some(item) = res {
-                    this.future.set(Some((this.f)(a, item)));
-                } else {
-                    break a;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => this.future.set(Some((this.f)(a, item))),
+                    PollNext::Pending => {
+                        *this.accum = Some(a);
+                        return Poll::Pending;
+                    }
+                    PollNext::Done => return Poll::Ready(a),
                 }
             } else {
                 panic!("Fold polled after completion")
             }
-        })
+        }
     }
 }

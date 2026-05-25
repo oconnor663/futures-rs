@@ -1,4 +1,5 @@
 use crate::stream::TryStreamExt;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
 use futures_core::stream::{FusedStream, TryStream};
@@ -29,6 +30,11 @@ impl<St: ?Sized + TryStream + Unpin> Future for TryNext<'_, St> {
     type Output = Result<Option<St::Ok>, St::Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.stream.try_poll_next_unpin(cx)?.map(Ok)
+        match self.stream.try_poll_next_unpin(cx) {
+            PollNext::Item(Ok(item)) => Poll::Ready(Ok(Some(item))),
+            PollNext::Item(Err(e)) => Poll::Ready(Err(e)),
+            PollNext::Pending => Poll::Pending,
+            PollNext::Done => Poll::Ready(Ok(None)),
+        }
     }
 }

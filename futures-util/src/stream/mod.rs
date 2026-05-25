@@ -2,16 +2,18 @@
 //!
 //! This module contains:
 //!
-//! - The [`Stream`] trait, for objects that can asynchronously produce a
+//! - The [`AsyncIterator`] trait, for objects that can asynchronously produce a
 //!   sequence of values.
 //! - The [`StreamExt`] and [`TryStreamExt`] trait, which provides adapters for
 //!   chaining and composing streams.
 //! - Top-level stream constructors like [`iter`](iter()) which creates a
 //!   stream from an iterator.
 
+use core::async_iter::AsyncIterator;
+
 #[cfg(feature = "alloc")]
 pub use futures_core::stream::{BoxStream, LocalBoxStream};
-pub use futures_core::stream::{FusedStream, Stream, TryStream};
+pub use futures_core::stream::{FusedStream, TryStream};
 
 // Extension traits and combinators
 
@@ -142,7 +144,7 @@ pub use abortable::abortable;
 // right implementations.
 pub(crate) fn assert_stream<T, S>(stream: S) -> S
 where
-    S: Stream<Item = T>,
+    S: AsyncIterator<Item = T>,
 {
     stream
 }

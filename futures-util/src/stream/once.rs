@@ -1,8 +1,8 @@
 use super::assert_stream;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -25,34 +25,55 @@ pin_project! {
     /// A stream which emits single element and then EOF.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Once<Fut> {
+    pub struct Once<Fut: Future> {
         #[pin]
-        future: Option<Fut>
+        future: Option<Fut>,
+        output: Option<Fut::Output>,
     }
 }
 
-impl<Fut> Once<Fut> {
+impl<Fut: Future> Once<Fut> {
     pub(crate) fn new(future: Fut) -> Self {
-        Self { future: Some(future) }
+        Self { future: Some(future), output: None }
     }
 }
 
-impl<Fut: Future> Stream for Once<Fut> {
+impl<Fut: Future> AsyncIterator for Once<Fut> {
     type Item = Fut::Output;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
+        if let Some(v) = this.output.take() {
+            return PollNext::Item(v);
+        }
         let v = match this.future.as_mut().as_pin_mut() {
-            Some(fut) => ready!(fut.poll(cx)),
-            None => return Poll::Ready(None),
+            Some(fut) => match fut.poll(cx) {
+                Poll::Ready(v) => v,
+                Poll::Pending => return PollNext::Pending,
+            },
+            None => return PollNext::Done,
         };
 
         this.future.set(None);
-        Poll::Ready(Some(v))
+        PollNext::Item(v)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.output.is_some() || this.future.is_none() {
+            return Poll::Ready(());
+        }
+        let v = match this.future.as_mut().as_pin_mut().unwrap().poll(cx) {
+            Poll::Ready(v) => v,
+            Poll::Pending => return Poll::Pending,
+        };
+        this.future.set(None);
+        *this.output = Some(v);
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.future.is_some() {
+        if self.future.is_some() || self.output.is_some() {
             (1, Some(1))
         } else {
             (0, Some(0))
@@ -62,6 +83,6 @@ impl<Fut: Future> Stream for Once<Fut> {
 
 impl<Fut: Future> FusedStream for Once<Fut> {
     fn is_terminated(&self) -> bool {
-        self.future.is_none()
+        self.future.is_none() && self.output.is_none()
     }
 }

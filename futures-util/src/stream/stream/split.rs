@@ -1,13 +1,13 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 
 use crate::lock::BiLock;
 
-/// A `Stream` part of the split pair
+/// A `AsyncIterator` part of the split pair
 #[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 #[cfg_attr(docsrs, doc(cfg(feature = "sink")))]
@@ -23,7 +23,7 @@ impl<S> SplitStream<S> {
 }
 
 impl<S: Unpin> SplitStream<S> {
-    /// Attempts to put the two "halves" of a split `Stream + Sink` back
+    /// Attempts to put the two "halves" of a split `AsyncIterator + Sink` back
     /// together. Succeeds only if the `SplitStream<S>` and `SplitSink<S>` are
     /// a matching pair originating from the same call to `StreamExt::split`.
     pub fn reunite<Item>(self, other: SplitSink<S, Item>) -> Result<S, ReuniteError<S, Item>>
@@ -34,11 +34,18 @@ impl<S: Unpin> SplitStream<S> {
     }
 }
 
-impl<S: Stream> Stream for SplitStream<S> {
+impl<S: AsyncIterator> AsyncIterator for SplitStream<S> {
     type Item = S::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        ready!(self.0.poll_lock(cx)).as_pin_mut().poll_next(cx)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<S::Item> {
+        match self.0.poll_lock(cx) {
+            Poll::Ready(mut inner) => inner.as_pin_mut().poll_next(cx),
+            Poll::Pending => PollNext::Pending,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        ready!(self.0.poll_lock(cx)).as_pin_mut().poll_progress(cx)
     }
 }
 
@@ -59,7 +66,7 @@ pub struct SplitSink<S, Item> {
 impl<S, Item> Unpin for SplitSink<S, Item> {}
 
 impl<S: Sink<Item> + Unpin, Item> SplitSink<S, Item> {
-    /// Attempts to put the two "halves" of a split `Stream + Sink` back
+    /// Attempts to put the two "halves" of a split `AsyncIterator + Sink` back
     /// together. Succeeds only if the `SplitStream<S>` and `SplitSink<S>` are
     /// a matching pair originating from the same call to `StreamExt::split`.
     pub fn reunite(self, other: SplitStream<S>) -> Result<S, ReuniteError<S, Item>> {
@@ -130,7 +137,7 @@ impl<S: Sink<Item>, Item> Sink<Item> for SplitSink<S, Item> {
     }
 }
 
-pub(super) fn split<S: Stream + Sink<Item>, Item>(s: S) -> (SplitSink<S, Item>, SplitStream<S>) {
+pub(super) fn split<S: AsyncIterator + Sink<Item>, Item>(s: S) -> (SplitSink<S, Item>, SplitStream<S>) {
     let (a, b) = BiLock::new(s);
     let read = SplitStream(a);
     let write = SplitSink(b);
@@ -138,7 +145,7 @@ pub(super) fn split<S: Stream + Sink<Item>, Item>(s: S) -> (SplitSink<S, Item>, 
 }
 
 /// Error indicating a `SplitSink<S>` and `SplitStream<S>` were not two halves
-/// of a `Stream + Split`, and thus could not be `reunite`d.
+/// of a `AsyncIterator + Split`, and thus could not be `reunite`d.
 #[cfg_attr(docsrs, doc(cfg(feature = "sink")))]
 pub struct ReuniteError<T, Item>(pub SplitSink<T, Item>, pub SplitStream<T>);
 
@@ -167,10 +174,14 @@ mod tests {
         phantom: PhantomData<Item>,
     }
 
-    impl<Item> Stream for NopStream<Item> {
+    impl<Item> AsyncIterator for NopStream<Item> {
         type Item = Item;
 
-        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> PollNext<Self::Item> {
+            todo!()
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
             todo!()
         }
     }

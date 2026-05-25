@@ -1,8 +1,8 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -33,7 +33,7 @@ where
 
 impl<St, Fut, F> ForEach<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -55,7 +55,7 @@ where
 
 impl<St, Fut, F> Future for ForEach<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future<Output = ()>,
 {
@@ -65,12 +65,20 @@ where
         let mut this = self.project();
         loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
-                ready!(fut.poll(cx));
+                match fut.poll(cx) {
+                    Poll::Ready(()) => {}
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                }
                 this.future.set(None);
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                this.future.set(Some((this.f)(item)));
             } else {
-                break;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => this.future.set(Some((this.f)(item))),
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => break,
+                }
             }
         }
         Poll::Ready(())

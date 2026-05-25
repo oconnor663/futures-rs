@@ -1,8 +1,10 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::PollNext;
 use futures::channel::mpsc;
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{self, FutureExt};
 use futures::stream::{self, select_all, FusedStream, SelectAll, StreamExt};
-use futures::task::Poll;
 use futures_test::task::noop_context;
 
 #[test]
@@ -11,7 +13,7 @@ fn is_terminated() {
     let mut tasks = SelectAll::new();
 
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(None));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Done);
     assert_eq!(tasks.is_terminated(), true);
 
     // Test that the sentinel value doesn't leak
@@ -24,9 +26,9 @@ fn is_terminated() {
     assert_eq!(tasks.len(), 1);
 
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(Some(1)));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Item(1));
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(None));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Done);
     assert_eq!(tasks.is_terminated(), true);
 }
 

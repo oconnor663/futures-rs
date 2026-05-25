@@ -1,4 +1,5 @@
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 use std::any::Any;
@@ -7,7 +8,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe, UnwindSafe};
 use std::pin::Pin;
 
 pin_project! {
-    /// Stream for the [`catch_unwind`](super::StreamExt::catch_unwind) method.
+    /// AsyncIterator for the [`catch_unwind`](super::StreamExt::catch_unwind) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct CatchUnwind<St> {
@@ -17,7 +18,7 @@ pin_project! {
     }
 }
 
-impl<St: Stream + UnwindSafe> CatchUnwind<St> {
+impl<St: AsyncIterator + UnwindSafe> CatchUnwind<St> {
     pub(super) fn new(stream: St) -> Self {
         Self { stream, caught_unwind: false }
     }
@@ -25,22 +26,39 @@ impl<St: Stream + UnwindSafe> CatchUnwind<St> {
     delegate_access_inner!(stream, St, ());
 }
 
-impl<St: Stream + UnwindSafe> Stream for CatchUnwind<St> {
+impl<St: AsyncIterator + UnwindSafe> AsyncIterator for CatchUnwind<St> {
     type Item = Result<St::Item, Box<dyn Any + Send>>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
         if *this.caught_unwind {
-            Poll::Ready(None)
+            PollNext::Done
         } else {
             let res = catch_unwind(AssertUnwindSafe(|| this.stream.as_mut().poll_next(cx)));
 
             match res {
-                Ok(poll) => poll.map(|opt| opt.map(Ok)),
+                Ok(poll) => poll.map(Ok),
                 Err(e) => {
                     *this.caught_unwind = true;
-                    Poll::Ready(Some(Err(e)))
+                    PollNext::Item(Err(e))
+                }
+            }
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+
+        if *this.caught_unwind {
+            Poll::Ready(())
+        } else {
+            let res = catch_unwind(AssertUnwindSafe(|| this.stream.as_mut().poll_progress(cx)));
+            match res {
+                Ok(poll) => poll,
+                Err(_) => {
+                    *this.caught_unwind = true;
+                    Poll::Ready(())
                 }
             }
         }

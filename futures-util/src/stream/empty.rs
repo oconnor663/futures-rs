@@ -1,10 +1,11 @@
 use super::assert_stream;
 use core::marker::PhantomData;
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 
-/// Stream for the [`empty`] function.
+/// AsyncIterator for the [`empty`] function.
 #[derive(Debug)]
 #[must_use = "streams do nothing unless polled"]
 pub struct Empty<T> {
@@ -26,11 +27,15 @@ impl<T> FusedStream for Empty<T> {
     }
 }
 
-impl<T> Stream for Empty<T> {
+impl<T> AsyncIterator for Empty<T> {
     type Item = T;
 
-    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(None)
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+        PollNext::Done
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

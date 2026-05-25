@@ -1,12 +1,13 @@
-//! Combinators and utilities for working with `Future`s, `Stream`s, `Sink`s,
+//! Combinators and utilities for working with `Future`s, `AsyncIterator`s, `Sink`s,
 //! and the `AsyncRead` and `AsyncWrite` traits.
 
 #![no_std]
+#![feature(async_iterator)]
 #![doc(test(
     no_crate_inject,
     attr(
         deny(warnings, rust_2018_idioms, single_use_lifetimes),
-        allow(dead_code, unused_assignments, unused_variables)
+        allow(dead_code, deprecated, unused_assignments, unused_variables)
     )
 ))]
 #![warn(missing_docs, unsafe_op_in_unsafe_fn)]
@@ -87,13 +88,29 @@ macro_rules! delegate_future {
     };
 }
 
+macro_rules! ready_next {
+    ($e:expr $(,)?) => {
+        match $e {
+            core::async_iter::PollNext::Item(t) => t,
+            core::async_iter::PollNext::Pending => return core::async_iter::PollNext::Pending,
+            core::async_iter::PollNext::Done => return core::async_iter::PollNext::Done,
+        }
+    };
+}
+
 macro_rules! delegate_stream {
     ($field:ident) => {
         fn poll_next(
             self: core::pin::Pin<&mut Self>,
             cx: &mut core::task::Context<'_>,
-        ) -> core::task::Poll<Option<Self::Item>> {
+        ) -> core::async_iter::PollNext<Self::Item> {
             self.project().$field.poll_next(cx)
+        }
+        fn poll_progress(
+            self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<()> {
+            self.project().$field.poll_progress(cx)
         }
         fn size_hint(&self) -> (usize, Option<usize>) {
             self.$field.size_hint()
@@ -224,9 +241,9 @@ macro_rules! delegate_all {
             }
         }
     };
-    (@trait Stream $name:ident < $($arg:ident),* > ($t:ty) $(where $($bound:tt)*)*) => {
-        impl<$($arg),*> futures_core::stream::Stream for $name<$($arg),*> where $t: futures_core::stream::Stream $(, $($bound)*)* {
-            type Item = <$t as futures_core::stream::Stream>::Item;
+    (@trait AsyncIterator $name:ident < $($arg:ident),* > ($t:ty) $(where $($bound:tt)*)*) => {
+        impl<$($arg),*> core::async_iter::AsyncIterator for $name<$($arg),*> where $t: core::async_iter::AsyncIterator $(, $($bound)*)* {
+            type Item = <$t as core::async_iter::AsyncIterator>::Item;
 
             delegate_stream!(inner);
         }
@@ -291,7 +308,7 @@ pub use crate::future::{Future, FutureExt, TryFuture, TryFutureExt};
 
 pub mod stream;
 #[doc(no_inline)]
-pub use crate::stream::{Stream, StreamExt, TryStream, TryStreamExt};
+pub use crate::stream::{StreamExt, TryStream, TryStreamExt};
 
 #[cfg(feature = "sink")]
 #[cfg_attr(docsrs, doc(cfg(feature = "sink")))]

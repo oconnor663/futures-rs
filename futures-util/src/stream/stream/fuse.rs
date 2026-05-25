@@ -1,13 +1,13 @@
 use core::pin::Pin;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`fuse`](super::StreamExt::fuse) method.
+    /// AsyncIterator for the [`fuse`](super::StreamExt::fuse) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct Fuse<St> {
@@ -34,27 +34,38 @@ impl<St> Fuse<St> {
     delegate_access_inner!(stream, St, ());
 }
 
-impl<S: Stream> FusedStream for Fuse<S> {
+impl<S: AsyncIterator> FusedStream for Fuse<S> {
     fn is_terminated(&self) -> bool {
         self.done
     }
 }
 
-impl<S: Stream> Stream for Fuse<S> {
+impl<S: AsyncIterator> AsyncIterator for Fuse<S> {
     type Item = S::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<S::Item> {
         let this = self.project();
 
         if *this.done {
-            return Poll::Ready(None);
+            return PollNext::Done;
         }
 
-        let item = ready!(this.stream.poll_next(cx));
-        if item.is_none() {
-            *this.done = true;
+        match this.stream.poll_next(cx) {
+            item @ PollNext::Item(_) | item @ PollNext::Pending => item,
+            PollNext::Done => {
+                *this.done = true;
+                PollNext::Done
+            }
         }
-        Poll::Ready(item)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if *this.done {
+            Poll::Ready(())
+        } else {
+            this.stream.poll_progress(cx)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -68,7 +79,7 @@ impl<S: Stream> Stream for Fuse<S> {
 
 // Forwarding impl of Sink from the underlying stream
 #[cfg(feature = "sink")]
-impl<S: Stream + Sink<Item>, Item> Sink<Item> for Fuse<S> {
+impl<S: AsyncIterator + Sink<Item>, Item> Sink<Item> for Fuse<S> {
     type Error = S::Error;
 
     delegate_sink!(stream, Item);

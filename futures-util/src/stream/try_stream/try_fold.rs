@@ -1,7 +1,7 @@
 use core::fmt;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future, TryFuture};
-use futures_core::ready;
 use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
@@ -67,27 +67,36 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
                 // we're currently processing a future to produce a new accum value
-                let res = ready!(fut.try_poll(cx));
+                let res = match fut.try_poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                };
                 this.future.set(None);
                 match res {
                     Ok(a) => *this.accum = Some(a),
-                    Err(e) => break Err(e),
+                    Err(e) => return Poll::Ready(Err(e)),
                 }
             } else if this.accum.is_some() {
                 // we're waiting on a new item from the stream
-                let res = ready!(this.stream.as_mut().try_poll_next(cx));
                 let a = this.accum.take().unwrap();
-                match res {
-                    Some(Ok(item)) => this.future.set(Some((this.f)(a, item))),
-                    Some(Err(e)) => break Err(e),
-                    None => break Ok(a),
+                match this.stream.as_mut().try_poll_next(cx) {
+                    PollNext::Item(Ok(item)) => this.future.set(Some((this.f)(a, item))),
+                    PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                    PollNext::Pending => {
+                        *this.accum = Some(a);
+                        return Poll::Pending;
+                    }
+                    PollNext::Done => return Poll::Ready(Ok(a)),
                 }
             } else {
                 panic!("Fold polled after completion")
             }
-        })
+        }
     }
 }

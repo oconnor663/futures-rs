@@ -1,8 +1,8 @@
 use core::mem;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -18,7 +18,7 @@ pin_project! {
     }
 }
 
-impl<St: Stream, FromA: Default, FromB: Default> Unzip<St, FromA, FromB> {
+impl<St: AsyncIterator, FromA: Default, FromB: Default> Unzip<St, FromA, FromB> {
     fn finish(self: Pin<&mut Self>) -> (FromA, FromB) {
         let this = self.project();
         (mem::take(this.left), mem::take(this.right))
@@ -42,7 +42,7 @@ where
 
 impl<St, A, B, FromA, FromB> Future for Unzip<St, FromA, FromB>
 where
-    St: Stream<Item = (A, B)>,
+    St: AsyncIterator<Item = (A, B)>,
     FromA: Default + Extend<A>,
     FromB: Default + Extend<B>,
 {
@@ -51,12 +51,13 @@ where
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<(FromA, FromB)> {
         let mut this = self.as_mut().project();
         loop {
-            match ready!(this.stream.as_mut().poll_next(cx)) {
-                Some(e) => {
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(e) => {
                     this.left.extend(Some(e.0));
                     this.right.extend(Some(e.1));
                 }
-                None => return Poll::Ready(self.finish()),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(self.finish()),
             }
         }
     }

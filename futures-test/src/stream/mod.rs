@@ -1,12 +1,12 @@
 //! Additional combinators for testing streams.
 
-use futures_core::stream::Stream;
+use core::async_iter::AsyncIterator;
 
 pub use crate::assert_unmoved::AssertUnmoved;
 pub use crate::interleave_pending::InterleavePending;
 
 /// Additional combinators for testing streams.
-pub trait StreamTestExt: Stream {
+pub trait StreamTestExt: AsyncIterator {
     /// Asserts that the given is not moved after being polled.
     ///
     /// A check for movement is performed each time the stream is polled
@@ -28,10 +28,11 @@ pub trait StreamTestExt: Stream {
     /// # Examples
     ///
     /// ```
+    /// #![feature(async_iterator)]
     /// use core::pin::pin;
     ///
-    /// use futures::task::Poll;
-    /// use futures::stream::{self, Stream};
+    /// use core::async_iter::{AsyncIterator, PollNext};
+    /// use futures::stream;
     /// use futures_test::task::noop_context;
     /// use futures_test::stream::StreamTestExt;
     ///
@@ -40,12 +41,12 @@ pub trait StreamTestExt: Stream {
     ///
     /// let mut cx = noop_context();
     ///
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Pending);
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Ready(Some(1)));
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Pending);
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Ready(Some(2)));
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Pending);
-    /// assert_eq!(stream.as_mut().poll_next(&mut cx), Poll::Ready(None));
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Pending);
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Item(1));
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Pending);
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Item(2));
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Pending);
+    /// assert_eq!(stream.as_mut().poll_next(&mut cx), PollNext::Done);
     /// ```
     fn interleave_pending(self) -> InterleavePending<Self>
     where
@@ -55,4 +56,4 @@ pub trait StreamTestExt: Stream {
     }
 }
 
-impl<St> StreamTestExt for St where St: Stream {}
+impl<St> StreamTestExt for St where St: AsyncIterator {}

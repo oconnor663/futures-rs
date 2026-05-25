@@ -1,4 +1,5 @@
 use crate::stream::{FuturesUnordered, StreamExt};
+use core::async_iter::PollNext;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::pin::Pin;
@@ -12,11 +13,15 @@ pin_project! {
     /// [`try_for_each_concurrent`](super::TryStreamExt::try_for_each_concurrent)
     /// method.
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct TryForEachConcurrent<St, Fut, F> {
+    pub struct TryForEachConcurrent<St, Fut, F>
+    where
+        Fut: Future,
+    {
         #[pin]
         stream: Option<St>,
         f: F,
         futures: FuturesUnordered<Fut>,
+        stream_pending: bool,
         limit: Option<NonZeroUsize>,
     }
 }
@@ -24,7 +29,7 @@ pin_project! {
 impl<St, Fut, F> fmt::Debug for TryForEachConcurrent<St, Fut, F>
 where
     St: fmt::Debug,
-    Fut: fmt::Debug,
+    Fut: Future + fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TryForEachConcurrent")
@@ -59,6 +64,7 @@ where
             limit: limit.and_then(NonZeroUsize::new),
             f,
             futures: FuturesUnordered::new(),
+            stream_pending: false,
         }
     }
 }
@@ -80,20 +86,26 @@ where
             if this.limit.map(|limit| limit.get() > this.futures.len()).unwrap_or(true) {
                 let poll_res = match this.stream.as_mut().as_pin_mut() {
                     Some(stream) => stream.try_poll_next(cx),
-                    None => Poll::Ready(None),
+                    None => PollNext::Done,
                 };
 
                 let elem = match poll_res {
-                    Poll::Ready(Some(Ok(elem))) => {
+                    PollNext::Item(Ok(elem)) => {
+                        *this.stream_pending = false;
                         made_progress_this_iter = true;
                         Some(elem)
                     }
-                    Poll::Ready(None) => {
+                    PollNext::Done => {
+                        *this.stream_pending = false;
                         this.stream.set(None);
                         None
                     }
-                    Poll::Pending => None,
-                    Poll::Ready(Some(Err(e))) => {
+                    PollNext::Pending => {
+                        *this.stream_pending = true;
+                        None
+                    }
+                    PollNext::Item(Err(e)) => {
+                        *this.stream_pending = false;
                         // Empty the stream and futures so that we know
                         // the future has completed.
                         this.stream.set(None);
@@ -108,14 +120,14 @@ where
             }
 
             match this.futures.poll_next_unpin(cx) {
-                Poll::Ready(Some(Ok(()))) => made_progress_this_iter = true,
-                Poll::Ready(None) => {
+                PollNext::Item(Ok(())) => made_progress_this_iter = true,
+                PollNext::Done => {
                     if this.stream.is_none() {
                         return Poll::Ready(Ok(()));
                     }
                 }
-                Poll::Pending => {}
-                Poll::Ready(Some(Err(e))) => {
+                PollNext::Pending => {}
+                PollNext::Item(Err(e)) => {
                     // Empty the stream and futures so that we know
                     // the future has completed.
                     this.stream.set(None);
@@ -125,6 +137,11 @@ where
             }
 
             if !made_progress_this_iter {
+                if !*this.stream_pending {
+                    if let Some(stream) = this.stream.as_mut().as_pin_mut() {
+                        let _ = stream.poll_progress(cx);
+                    }
+                }
                 return Poll::Pending;
             }
         }

@@ -1,17 +1,27 @@
 use super::assert_stream;
-use crate::stream::{select_with_strategy, PollNext, SelectWithStrategy};
+use crate::stream::{
+    select_with_strategy, PollNext as SelectPollNext, SelectWithStrategy,
+};
+use core::async_iter::{AsyncIterator, PollNext};
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`select()`] function.
+    /// AsyncIterator for the [`select()`] function.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Select<St1, St2> {
+    pub struct Select<St1, St2>
+        where St1: AsyncIterator, St2: AsyncIterator<Item = St1::Item>,
+    {
         #[pin]
-        inner: SelectWithStrategy<St1, St2, fn(&mut PollNext)-> PollNext, PollNext>,
+        inner: SelectWithStrategy<
+            St1,
+            St2,
+            fn(&mut SelectPollNext) -> SelectPollNext,
+            SelectPollNext,
+        >,
     }
 }
 
@@ -46,10 +56,10 @@ pin_project! {
 /// ```
 pub fn select<St1, St2>(stream1: St1, stream2: St2) -> Select<St1, St2>
 where
-    St1: Stream,
-    St2: Stream<Item = St1::Item>,
+    St1: AsyncIterator,
+    St2: AsyncIterator<Item = St1::Item>,
 {
-    fn round_robin(last: &mut PollNext) -> PollNext {
+    fn round_robin(last: &mut SelectPollNext) -> SelectPollNext {
         last.toggle()
     }
 
@@ -58,7 +68,11 @@ where
     })
 }
 
-impl<St1, St2> Select<St1, St2> {
+impl<St1, St2> Select<St1, St2>
+where
+    St1: AsyncIterator,
+    St2: AsyncIterator<Item = St1::Item>,
+{
     /// Acquires a reference to the underlying streams that this combinator is
     /// pulling from.
     pub fn get_ref(&self) -> (&St1, &St2) {
@@ -95,23 +109,27 @@ impl<St1, St2> Select<St1, St2> {
 
 impl<St1, St2> FusedStream for Select<St1, St2>
 where
-    St1: Stream,
-    St2: Stream<Item = St1::Item>,
+    St1: AsyncIterator,
+    St2: AsyncIterator<Item = St1::Item>,
 {
     fn is_terminated(&self) -> bool {
         self.inner.is_terminated()
     }
 }
 
-impl<St1, St2> Stream for Select<St1, St2>
+impl<St1, St2> AsyncIterator for Select<St1, St2>
 where
-    St1: Stream,
-    St2: Stream<Item = St1::Item>,
+    St1: AsyncIterator,
+    St2: AsyncIterator<Item = St1::Item>,
 {
     type Item = St1::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St1::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<St1::Item> {
         let this = self.project();
         this.inner.poll_next(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().inner.poll_progress(cx)
     }
 }

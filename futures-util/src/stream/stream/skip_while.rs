@@ -1,17 +1,17 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`skip_while`](super::StreamExt::skip_while) method.
+    /// AsyncIterator for the [`skip_while`](super::StreamExt::skip_while) method.
     #[must_use = "streams do nothing unless polled"]
-    pub struct SkipWhile<St, Fut, F> where St: Stream {
+    pub struct SkipWhile<St, Fut, F> where St: AsyncIterator {
         #[pin]
         stream: St,
         f: F,
@@ -24,7 +24,7 @@ pin_project! {
 
 impl<St, Fut, F> fmt::Debug for SkipWhile<St, Fut, F>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
     Fut: fmt::Debug,
 {
@@ -40,7 +40,7 @@ where
 
 impl<St, Fut, F> SkipWhile<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -62,37 +62,53 @@ where
     }
 }
 
-impl<St, Fut, F> Stream for SkipWhile<St, Fut, F>
+impl<St, Fut, F> AsyncIterator for SkipWhile<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<St::Item> {
         let mut this = self.project();
 
         if *this.done_skipping {
             return this.stream.poll_next(cx);
         }
 
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.pending_fut.as_mut().as_pin_mut() {
-                let skipped = ready!(fut.poll(cx));
+                let skipped = match fut.poll(cx) {
+                    Poll::Ready(skipped) => skipped,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        break PollNext::Pending;
+                    }
+                };
                 let item = this.pending_item.take();
                 this.pending_fut.set(None);
                 if !skipped {
                     *this.done_skipping = true;
-                    break item;
+                    break PollNext::Item(item.unwrap());
                 }
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                this.pending_fut.set(Some((this.f)(&item)));
-                *this.pending_item = Some(item);
             } else {
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => {
+                        this.pending_fut.set(Some((this.f)(&item)));
+                        *this.pending_item = Some(item);
+                    }
+                    PollNext::Pending => break PollNext::Pending,
+                    PollNext::Done => break PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.pending_fut.is_none());
+        this.stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -114,7 +130,7 @@ where
 #[cfg(feature = "sink")]
 impl<S, Fut, F, Item> Sink<Item> for SkipWhile<S, Fut, F>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
     F: FnMut(&S::Item) -> Fut,
     Fut: Future<Output = bool>,
 {

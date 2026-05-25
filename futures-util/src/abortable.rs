@@ -5,7 +5,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, Ordering};
 use futures_core::future::Future;
 use futures_core::task::{Context, Poll};
-use futures_core::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use pin_project_lite::pin_project;
 
 pin_project! {
@@ -171,14 +171,47 @@ where
     }
 }
 
-impl<St> Stream for Abortable<St>
+impl<St> AsyncIterator for Abortable<St>
 where
-    St: Stream,
+    St: AsyncIterator,
 {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.try_poll(cx, |stream, cx| stream.poll_next(cx)).map(Result::ok).map(Option::flatten)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        let mut this = self;
+        if this.is_aborted() {
+            return PollNext::Done;
+        }
+
+        match this.as_mut().project().task.poll_next(cx) {
+            item @ PollNext::Item(_) | item @ PollNext::Done => item,
+            PollNext::Pending => {
+                this.inner.waker.register(cx.waker());
+                if this.is_aborted() {
+                    PollNext::Done
+                } else {
+                    PollNext::Pending
+                }
+            }
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self;
+        if this.is_aborted() {
+            return Poll::Ready(());
+        }
+
+        if this.as_mut().project().task.poll_progress(cx).is_ready() {
+            return Poll::Ready(());
+        }
+
+        this.inner.waker.register(cx.waker());
+        if this.is_aborted() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 

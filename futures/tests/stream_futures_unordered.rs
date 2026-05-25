@@ -1,3 +1,6 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::PollNext;
 use futures::channel::oneshot;
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{self, join, Future, FutureExt};
@@ -16,7 +19,7 @@ fn is_terminated() {
     let mut tasks = FuturesUnordered::new();
 
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(None));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Done);
     assert_eq!(tasks.is_terminated(), true);
 
     // Test that the sentinel value doesn't leak
@@ -31,9 +34,9 @@ fn is_terminated() {
     assert_eq!(tasks.iter_mut().len(), 1);
 
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(Some(1)));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Item(1));
     assert_eq!(tasks.is_terminated(), false);
-    assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(None));
+    assert_eq!(tasks.poll_next_unpin(&mut cx), PollNext::Done);
     assert_eq!(tasks.is_terminated(), true);
 }
 
@@ -70,10 +73,10 @@ fn works_2() {
     b_tx.send(10).unwrap();
 
     let mut cx = noop_context();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(9))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(9)));
     c_tx.send(20).unwrap();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(30))));
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(None));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(30)));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Done);
 }
 
 #[test]
@@ -105,7 +108,7 @@ fn finished_future() {
 
     b_tx.send(12).unwrap();
     c_tx.send(3).unwrap();
-    assert!(stream.poll_next_unpin(cx).is_ready());
+    assert!(stream.poll_next_unpin(cx).is_item());
     assert!(stream.poll_next_unpin(cx).is_pending());
     assert!(stream.poll_next_unpin(cx).is_pending());
 }
@@ -307,22 +310,22 @@ fn len_valid_during_out_of_order_completion() {
     assert_eq!(stream.len(), 3);
 
     b_tx.send(4).unwrap();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(4))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(4)));
     assert_eq!(stream.len(), 2);
 
     stream.push(d_rx);
     assert_eq!(stream.len(), 3);
 
     c_tx.send(5).unwrap();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(5))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(5)));
     assert_eq!(stream.len(), 2);
 
     d_tx.send(6).unwrap();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(6))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(6)));
     assert_eq!(stream.len(), 1);
 
     a_tx.send(7).unwrap();
-    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(7))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), PollNext::Item(Ok(7)));
     assert_eq!(stream.len(), 0);
 }
 
@@ -357,7 +360,7 @@ fn polled_only_once_at_most_per_iteration() {
     assert_eq!(33, tasks.iter().filter(|f| f.polled).count());
 
     let mut tasks = FuturesUnordered::<F>::new();
-    assert_eq!(Poll::Ready(None), tasks.poll_next_unpin(cx));
+    assert_eq!(PollNext::Done, tasks.poll_next_unpin(cx));
 }
 
 #[test]

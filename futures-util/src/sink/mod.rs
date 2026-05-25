@@ -9,7 +9,8 @@
 use crate::future::{assert_future, Either};
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::stream::{Stream, TryStream};
+use core::async_iter::AsyncIterator;
+use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 
 #[cfg(feature = "compat")]
@@ -119,7 +120,7 @@ pub trait SinkExt<Item>: Sink<Item> {
     fn with_flat_map<U, St, F>(self, f: F) -> WithFlatMap<Self, Item, U, St, F>
     where
         F: FnMut(U) -> St,
-        St: Stream<Item = Result<Item, Self::Error>>,
+        St: AsyncIterator<Item = Result<Item, Self::Error>>,
         Self: Sized,
     {
         assert_sink::<U, Self::Error, _>(WithFlatMap::new(self, f))
@@ -150,7 +151,7 @@ pub trait SinkExt<Item>: Sink<Item> {
 
     /// Map this sink's error to a different error type using the `Into` trait.
     ///
-    /// If wanting to map errors of a `Sink + Stream`, use `.sink_err_into().err_into()`.
+    /// If wanting to map errors of a `Sink + AsyncIterator`, use `.sink_err_into().err_into()`.
     fn sink_err_into<E>(self) -> err_into::SinkErrInto<Self, Item, E>
     where
         Self: Sized,
@@ -251,11 +252,11 @@ pub trait SinkExt<Item>: Sink<Item> {
     /// `stream` and send them to `self`.
     fn send_all<'a, St>(&'a mut self, stream: &'a mut St) -> SendAll<'a, Self, St>
     where
-        St: TryStream<Ok = Item, Error = Self::Error> + Stream + Unpin + ?Sized,
-        // St: Stream<Item = Result<Item, Self::Error>> + Unpin + ?Sized,
+        St: TryStream<Ok = Item, Error = Self::Error> + AsyncIterator + Unpin + ?Sized,
+        // St: AsyncIterator<Item = Result<Item, Self::Error>> + Unpin + ?Sized,
         Self: Unpin,
     {
-        // TODO: type mismatch resolving `<St as Stream>::Item == std::result::Result<Item, <Self as futures_sink::Sink<Item>>::Error>`
+        // TODO: type mismatch resolving `<St as AsyncIterator>::Item == std::result::Result<Item, <Self as futures_sink::Sink<Item>>::Error>`
         // assert_future::<Result<(), Self::Error>, _>(SendAll::new(self, stream))
         SendAll::new(self, stream)
     }

@@ -5,8 +5,7 @@ use core::fmt::{self, Debug};
 use core::iter::FromIterator;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::{
     task::{Context, Poll},
     FusedStream,
@@ -188,31 +187,43 @@ impl<Fut: Future> Default for FuturesOrdered<Fut> {
     }
 }
 
-impl<Fut: Future> Stream for FuturesOrdered<Fut> {
+impl<Fut: Future> AsyncIterator for FuturesOrdered<Fut> {
     type Item = Fut::Output;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let this = &mut *self;
 
         // Check to see if we've already received the next value
         if let Some(next_output) = this.queued_outputs.peek_mut() {
             if next_output.index == this.next_outgoing_index {
                 this.next_outgoing_index += 1;
-                return Poll::Ready(Some(PeekMut::pop(next_output).data));
+                return PollNext::Item(PeekMut::pop(next_output).data);
             }
         }
 
         loop {
-            match ready!(this.in_progress_queue.poll_next_unpin(cx)) {
-                Some(output) => {
+            match this.in_progress_queue.poll_next_unpin(cx) {
+                PollNext::Item(output) => {
                     if output.index == this.next_outgoing_index {
                         this.next_outgoing_index += 1;
-                        return Poll::Ready(Some(output.data));
+                        return PollNext::Item(output.data);
                     } else {
                         this.queued_outputs.push(output)
                     }
                 }
-                None => return Poll::Ready(None),
+                PollNext::Pending => return PollNext::Pending,
+                PollNext::Done => return PollNext::Done,
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        loop {
+            match this.in_progress_queue.poll_next_unpin(cx) {
+                PollNext::Item(output) => this.queued_outputs.push(output),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(()),
             }
         }
     }

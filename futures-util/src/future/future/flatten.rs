@@ -1,7 +1,8 @@
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
@@ -64,7 +65,7 @@ where
 impl<Fut> FusedStream for Flatten<Fut, Fut::Output>
 where
     Fut: Future,
-    Fut::Output: Stream,
+    Fut::Output: AsyncIterator,
 {
     fn is_terminated(&self) -> bool {
         match self {
@@ -74,30 +75,48 @@ where
     }
 }
 
-impl<Fut> Stream for Flatten<Fut, Fut::Output>
+impl<Fut> AsyncIterator for Flatten<Fut, Fut::Output>
 where
     Fut: Future,
-    Fut::Output: Stream,
+    Fut::Output: AsyncIterator,
 {
-    type Item = <Fut::Output as Stream>::Item;
+    type Item = <Fut::Output as AsyncIterator>::Item;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(loop {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        loop {
+            match self.as_mut().project() {
+                FlattenProj::First { f } => {
+                    let f = match f.poll(cx) {
+                        Poll::Ready(f) => f,
+                        Poll::Pending => break PollNext::Pending,
+                    };
+                    self.set(Self::Second { f });
+                }
+                FlattenProj::Second { f } => {
+                    match f.poll_next(cx) {
+                        item @ PollNext::Item(_) | item @ PollNext::Pending => break item,
+                        PollNext::Done => {
+                            self.set(Self::Empty);
+                            break PollNext::Done;
+                        }
+                    }
+                }
+                FlattenProj::Empty => break PollNext::Done,
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
             match self.as_mut().project() {
                 FlattenProj::First { f } => {
                     let f = ready!(f.poll(cx));
                     self.set(Self::Second { f });
                 }
-                FlattenProj::Second { f } => {
-                    let output = ready!(f.poll_next(cx));
-                    if output.is_none() {
-                        self.set(Self::Empty);
-                    }
-                    break output;
-                }
-                FlattenProj::Empty => break None,
+                FlattenProj::Second { f } => break f.poll_progress(cx),
+                FlattenProj::Empty => break Poll::Ready(()),
             }
-        })
+        }
     }
 }
 

@@ -1,3 +1,6 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+
 use futures::channel::{mpsc, oneshot};
 use futures::executor::block_on;
 use futures::future::{self, poll_fn, FutureExt};

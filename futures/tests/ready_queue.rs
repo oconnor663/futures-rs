@@ -1,3 +1,5 @@
+#![feature(async_iterator)]
+use core::async_iter::PollNext;
 use futures::channel::oneshot;
 use futures::executor::{block_on, block_on_stream};
 use futures::future;
@@ -20,19 +22,19 @@ fn basic_usage() {
         queue.push(rx2);
         queue.push(rx3);
 
-        assert!(!queue.poll_next_unpin(cx).is_ready());
+        assert!(queue.poll_next_unpin(cx).is_pending());
 
         tx2.send("hello").unwrap();
 
-        assert_eq!(Poll::Ready(Some(Ok("hello"))), queue.poll_next_unpin(cx));
-        assert!(!queue.poll_next_unpin(cx).is_ready());
+        assert_eq!(PollNext::Item(Ok("hello")), queue.poll_next_unpin(cx));
+        assert!(queue.poll_next_unpin(cx).is_pending());
 
         tx1.send("world").unwrap();
         tx3.send("world2").unwrap();
 
-        assert_eq!(Poll::Ready(Some(Ok("world"))), queue.poll_next_unpin(cx));
-        assert_eq!(Poll::Ready(Some(Ok("world2"))), queue.poll_next_unpin(cx));
-        assert_eq!(Poll::Ready(None), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Item(Ok("world")), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Item(Ok("world2")), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Done, queue.poll_next_unpin(cx));
     }));
 }
 
@@ -48,19 +50,19 @@ fn resolving_errors() {
         queue.push(rx2);
         queue.push(rx3);
 
-        assert!(!queue.poll_next_unpin(cx).is_ready());
+        assert!(queue.poll_next_unpin(cx).is_pending());
 
         drop(tx2);
 
-        assert_eq!(Poll::Ready(Some(Err(oneshot::Canceled))), queue.poll_next_unpin(cx));
-        assert!(!queue.poll_next_unpin(cx).is_ready());
+        assert_eq!(PollNext::Item(Err(oneshot::Canceled)), queue.poll_next_unpin(cx));
+        assert!(queue.poll_next_unpin(cx).is_pending());
 
         drop(tx1);
         tx3.send("world2").unwrap();
 
-        assert_eq!(Poll::Ready(Some(Err(oneshot::Canceled))), queue.poll_next_unpin(cx));
-        assert_eq!(Poll::Ready(Some(Ok("world2"))), queue.poll_next_unpin(cx));
-        assert_eq!(Poll::Ready(None), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Item(Err(oneshot::Canceled)), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Item(Ok("world2")), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Done, queue.poll_next_unpin(cx));
     }));
 }
 
@@ -143,6 +145,6 @@ fn panicking_future_dropped() {
         let r = panic::catch_unwind(AssertUnwindSafe(|| queue.poll_next_unpin(cx)));
         assert!(r.is_err());
         assert!(queue.is_empty());
-        assert_eq!(Poll::Ready(None), queue.poll_next_unpin(cx));
+        assert_eq!(PollNext::Done, queue.poll_next_unpin(cx));
     }));
 }

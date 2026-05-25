@@ -9,13 +9,13 @@ use crate::never::Never;
 use crate::stream::assert_stream;
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
+use core::async_iter::AsyncIterator;
 use core::pin::pin;
 use core::pin::Pin;
 #[cfg(feature = "alloc")]
 use futures_core::future::{BoxFuture, LocalBoxFuture};
 use futures_core::{
     future::Future,
-    stream::Stream,
     task::{Context, Poll},
 };
 
@@ -34,10 +34,10 @@ delegate_all!(
 );
 
 delegate_all!(
-    /// Stream for the [`flatten_stream`](FutureExt::flatten_stream) method.
+    /// AsyncIterator for the [`flatten_stream`](FutureExt::flatten_stream) method.
     FlattenStream<F>(
         flatten::Flatten<F, <F as Future>::Output>
-    ): Debug + Sink + Stream + FusedStream + New[|x: F| flatten::Flatten::new(x)]
+    ): Debug + Sink + AsyncIterator + FusedStream + New[|x: F| flatten::Flatten::new(x)]
     where F: Future
 );
 
@@ -52,10 +52,11 @@ delegate_all!(
 );
 
 delegate_all!(
-    /// Stream for the [`into_stream`](FutureExt::into_stream) method.
+    /// AsyncIterator for the [`into_stream`](FutureExt::into_stream) method.
     IntoStream<F>(
         crate::stream::Once<F>
-    ): Debug + Stream + FusedStream + New[|x: F| crate::stream::Once::new(x)]
+    ): Debug + AsyncIterator + FusedStream + New[|x: F| crate::stream::Once::new(x)]
+    where F: Future
 );
 
 delegate_all!(
@@ -338,10 +339,10 @@ pub trait FutureExt: Future {
     /// ```
     fn flatten_stream(self) -> FlattenStream<Self>
     where
-        Self::Output: Stream,
+        Self::Output: AsyncIterator,
         Self: Sized,
     {
-        assert_stream::<<Self::Output as Stream>::Item, _>(FlattenStream::new(self))
+        assert_stream::<<Self::Output as AsyncIterator>::Item, _>(FlattenStream::new(self))
     }
 
     /// Fuse a future such that `poll` will never again be called once it has

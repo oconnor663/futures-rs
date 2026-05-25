@@ -1,6 +1,6 @@
 use super::assert_stream;
 use crate::stream::{AbortHandle, Abortable};
-use crate::Stream;
+use core::async_iter::AsyncIterator;
 
 /// Creates a new `Abortable` stream and an `AbortHandle` which can be used to stop it.
 ///
@@ -11,7 +11,7 @@ use crate::Stream;
 /// library is activated, and it is activated by default.
 pub fn abortable<St>(stream: St) -> (Abortable<St>, AbortHandle)
 where
-    St: Stream,
+    St: AsyncIterator,
 {
     let (handle, reg) = AbortHandle::new_pair();
     let abortable = assert_stream::<St::Item, _>(Abortable::new(stream, reg));

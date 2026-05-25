@@ -1,8 +1,8 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -25,7 +25,7 @@ where
     }
 }
 
-impl<St: Stream> Count<St> {
+impl<St: AsyncIterator> Count<St> {
     pub(super) fn new(stream: St) -> Self {
         Self { stream, count: 0 }
     }
@@ -37,17 +37,18 @@ impl<St: FusedStream> FusedFuture for Count<St> {
     }
 }
 
-impl<St: Stream> Future for Count<St> {
+impl<St: AsyncIterator> Future for Count<St> {
     type Output = usize;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
 
-        Poll::Ready(loop {
-            match ready!(this.stream.as_mut().poll_next(cx)) {
-                Some(_) => *this.count += 1,
-                None => break *this.count,
+        loop {
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(_) => *this.count += 1,
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(*this.count),
             }
-        })
+        }
     }
 }

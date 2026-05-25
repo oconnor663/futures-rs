@@ -1,8 +1,8 @@
 use core::marker::PhantomData;
 use core::pin::Pin;
 
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
@@ -17,10 +17,10 @@ use crate::stream::IntoStream;
 use crate::TryStreamExt;
 
 delegate_all!(
-    /// Stream for the [`try_flatten_unordered`](super::TryStreamExt::try_flatten_unordered) method.
+    /// AsyncIterator for the [`try_flatten_unordered`](super::TryStreamExt::try_flatten_unordered) method.
     TryFlattenUnordered<St>(
         FlattenUnorderedWithFlowController<NestedTryStreamIntoEitherTryStream<St>, PropagateBaseStreamError<St>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)]
         + New[
             |stream: St, limit: impl Into<Option<usize>>|
                 FlattenUnorderedWithFlowController::new(
@@ -83,11 +83,18 @@ impl<T> Single<T> {
 
 impl<T> Unpin for Single<T> {}
 
-impl<T> Stream for Single<T> {
+impl<T> AsyncIterator for Single<T> {
     type Item = T;
 
-    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(self.0.take())
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+        match self.0.take() {
+            Some(item) => PollNext::Item(item),
+            None => PollNext::Done,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -99,8 +106,8 @@ impl<T> Stream for Single<T> {
 #[derive(Debug, Clone, Copy)]
 pub struct PropagateBaseStreamError<St>(PhantomData<St>);
 
-type BaseStreamItem<St> = <NestedTryStreamIntoEitherTryStream<St> as Stream>::Item;
-type InnerStreamItem<St> = <BaseStreamItem<St> as Stream>::Item;
+type BaseStreamItem<St> = <NestedTryStreamIntoEitherTryStream<St> as AsyncIterator>::Item;
+type InnerStreamItem<St> = <BaseStreamItem<St> as AsyncIterator>::Item;
 
 impl<St> FlowController<BaseStreamItem<St>, InnerStreamItem<St>> for PropagateBaseStreamError<St>
 where
@@ -120,34 +127,39 @@ where
 
 type SingleStreamResult<St> = Single<Result<<St as TryStream>::Ok, <St as TryStream>::Error>>;
 
-impl<St> Stream for NestedTryStreamIntoEitherTryStream<St>
+impl<St> AsyncIterator for NestedTryStreamIntoEitherTryStream<St>
 where
     St: TryStream,
     St::Ok: TryStream + Unpin,
     <St::Ok as TryStream>::Error: From<St::Error>,
 {
     // Item is either an inner stream or a stream containing a single error.
-    // This will allow using `Either`'s `Stream` implementation as both branches are actually streams of `Result`'s.
+    // This will allow using `Either`'s `AsyncIterator` implementation as both branches are actually streams of `Result`'s.
     type Item = Either<IntoStream<St::Ok>, SingleStreamResult<St::Ok>>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let item = ready!(self.project().stream.try_poll_next(cx));
-
-        let out = match item {
-            Some(res) => match res {
-                // Emit successful inner stream as is
-                Ok(stream) => Either::Left(stream.into_stream()),
-                // Wrap an error into a stream containing a single item
-                err @ Err(_) => {
-                    let res = err.map(|_: St::Ok| unreachable!()).map_err(Into::into);
-
-                    Either::Right(Single::new(res))
-                }
-            },
-            None => return Poll::Ready(None),
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        let item = match self.project().stream.try_poll_next(cx) {
+            PollNext::Item(res) => res,
+            PollNext::Pending => return PollNext::Pending,
+            PollNext::Done => return PollNext::Done,
         };
 
-        Poll::Ready(Some(out))
+        let out = match item {
+                // Emit successful inner stream as is
+            Ok(stream) => Either::Left(stream.into_stream()),
+                // Wrap an error into a stream containing a single item
+            err @ Err(_) => {
+                let res = err.map(|_: St::Ok| unreachable!()).map_err(Into::into);
+
+                Either::Right(Single::new(res))
+            }
+        };
+
+        PollNext::Item(out)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
     }
 }
 

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use futures::executor::block_on;
 use futures::future::{Future, FutureExt};
 use futures::io::{AsyncBufReadExt, AsyncRead, Cursor};

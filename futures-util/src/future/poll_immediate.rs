@@ -1,7 +1,8 @@
 use super::assert_future;
+use core::async_iter::{AsyncIterator, PollNext};
 use core::pin::Pin;
 use futures_core::task::{Context, Poll};
-use futures_core::{FusedFuture, Future, Stream};
+use futures_core::{FusedFuture, Future};
 use pin_project_lite::pin_project;
 
 pin_project! {
@@ -10,9 +11,10 @@ pin_project! {
     /// It will never return [Poll::Pending](core::task::Poll::Pending)
     #[derive(Debug, Clone)]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct PollImmediate<T> {
+    pub struct PollImmediate<F: Future> {
         #[pin]
-        future: Option<T>
+        future: Option<F>,
+        output: Option<F::Output>,
     }
 }
 
@@ -25,6 +27,11 @@ where
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let mut this = self.project();
+        if let Some(output) = this.output.take() {
+            this.future.set(None);
+            return Poll::Ready(Some(output));
+        }
+
         let inner =
             this.future.as_mut().as_pin_mut().expect("PollImmediate polled after completion");
         match inner.poll(cx) {
@@ -43,7 +50,7 @@ impl<T: Future> FusedFuture for PollImmediate<T> {
     }
 }
 
-/// A [Stream](crate::stream::Stream) implementation that can be polled repeatedly until the future is done.
+/// A [AsyncIterator](crate::stream::AsyncIterator) implementation that can be polled repeatedly until the future is done.
 /// The stream will never return [Poll::Pending](core::task::Poll::Pending)
 /// so polling it in a tight loop is worse than using a blocking synchronous function.
 /// ```
@@ -69,21 +76,45 @@ impl<T: Future> FusedFuture for PollImmediate<T> {
 /// assert_eq!(p.next().await, None);
 /// # });
 /// ```
-impl<T, F> Stream for PollImmediate<F>
+impl<T, F> AsyncIterator for PollImmediate<F>
 where
     F: Future<Output = T>,
 {
     type Item = Poll<T>;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
+        if let Some(output) = this.output.take() {
+            this.future.set(None);
+            return PollNext::Item(Poll::Ready(output));
+        }
+
         match this.future.as_mut().as_pin_mut() {
             // inner is gone, so we can signal that the stream is closed.
-            None => Poll::Ready(None),
-            Some(fut) => Poll::Ready(Some(fut.poll(cx).map(|t| {
-                this.future.set(None);
-                t
-            }))),
+            None => PollNext::Done,
+            Some(fut) => PollNext::Item(match fut.poll(cx) {
+                Poll::Ready(t) => {
+                    this.future.set(None);
+                    Poll::Ready(t)
+                }
+                Poll::Pending => Poll::Pending,
+            }),
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.output.is_some() || this.future.is_none() {
+            return Poll::Ready(());
+        }
+
+        let fut = this.future.as_mut().as_pin_mut().unwrap();
+        match fut.poll(cx) {
+            Poll::Ready(output) => {
+                *this.output = Some(output);
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -127,5 +158,8 @@ where
 /// # });
 /// ```
 pub fn poll_immediate<F: Future>(f: F) -> PollImmediate<F> {
-    assert_future::<Option<F::Output>, PollImmediate<F>>(PollImmediate { future: Some(f) })
+    assert_future::<Option<F::Output>, PollImmediate<F>>(PollImmediate {
+        future: Some(f),
+        output: None,
+    })
 }
