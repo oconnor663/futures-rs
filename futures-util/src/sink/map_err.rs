@@ -1,5 +1,6 @@
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::AsyncIterator;
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
@@ -51,8 +52,8 @@ where
     }
 }
 
-// Forwarding impl of Stream from the underlying sink
-impl<S: Stream, F> Stream for SinkMapErr<S, F> {
+// Forwarding impl of AsyncIterator from the underlying sink
+impl<S: AsyncIterator, F> AsyncIterator for SinkMapErr<S, F> {
     type Item = S::Item;
 
     delegate_stream!(sink);

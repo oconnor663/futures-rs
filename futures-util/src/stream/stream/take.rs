@@ -1,14 +1,14 @@
 use core::cmp;
 use core::pin::Pin;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`take`](super::StreamExt::take) method.
+    /// AsyncIterator for the [`take`](super::StreamExt::take) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct Take<St> {
@@ -18,7 +18,7 @@ pin_project! {
     }
 }
 
-impl<St: Stream> Take<St> {
+impl<St: AsyncIterator> Take<St> {
     pub(super) fn new(stream: St, n: usize) -> Self {
         Self { stream, remaining: n }
     }
@@ -26,24 +26,36 @@ impl<St: Stream> Take<St> {
     delegate_access_inner!(stream, St, ());
 }
 
-impl<St> Stream for Take<St>
+impl<St> AsyncIterator for Take<St>
 where
-    St: Stream,
+    St: AsyncIterator,
 {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<St::Item> {
         if self.remaining == 0 {
-            Poll::Ready(None)
+            PollNext::Done
         } else {
             let this = self.project();
-            let next = ready!(this.stream.poll_next(cx));
-            if next.is_some() {
-                *this.remaining -= 1;
-            } else {
-                *this.remaining = 0;
+            match this.stream.poll_next(cx) {
+                item @ PollNext::Item(_) => {
+                    *this.remaining -= 1;
+                    item
+                }
+                PollNext::Pending => PollNext::Pending,
+                PollNext::Done => {
+                    *this.remaining = 0;
+                    PollNext::Done
+                }
             }
-            Poll::Ready(next)
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.remaining == 0 {
+            Poll::Ready(())
+        } else {
+            self.project().stream.poll_progress(cx)
         }
     }
 
@@ -78,7 +90,7 @@ where
 #[cfg(feature = "sink")]
 impl<S, Item> Sink<Item> for Take<S>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
 {
     type Error = S::Error;
 

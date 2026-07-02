@@ -1,8 +1,10 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::PollNext;
 use futures::channel::oneshot;
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{self, join, Future, FutureExt, TryFutureExt};
 use futures::stream::{FuturesOrdered, StreamExt};
-use futures::task::Poll;
 use futures_test::task::noop_context;
 use std::any::Any;
 
@@ -40,10 +42,10 @@ fn works_2() {
     let mut cx = noop_context();
     a_tx.send(33).unwrap();
     b_tx.send(33).unwrap();
-    assert!(stream.poll_next_unpin(&mut cx).is_ready());
+    assert!(stream.poll_next_unpin(&mut cx).is_item());
     assert!(stream.poll_next_unpin(&mut cx).is_pending());
     c_tx.send(33).unwrap();
-    assert!(stream.poll_next_unpin(&mut cx).is_ready());
+    assert!(stream.poll_next_unpin(&mut cx).is_item());
 }
 
 #[test]
@@ -66,16 +68,16 @@ fn test_push_front() {
     c_tx.send(3).unwrap();
 
     // 1 and 2 should be received in order
-    assert_eq!(Poll::Ready(Some(Ok(1))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(2))), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(1)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(2)), stream.poll_next_unpin(&mut cx));
 
     stream.push_front(d_rx);
     d_tx.send(4).unwrap();
 
     // we pushed `d_rx` to the front and sent 4, so we should receive 4 next
     // and then 3 after it
-    assert_eq!(Poll::Ready(Some(Ok(4))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(3))), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(4)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(3)), stream.poll_next_unpin(&mut cx));
 }
 
 #[test]
@@ -99,14 +101,14 @@ fn test_push_back() {
 
     // All results should be received in order
 
-    assert_eq!(Poll::Ready(Some(Ok(1))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(2))), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(1)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(2)), stream.poll_next_unpin(&mut cx));
 
     stream.push_back(d_rx);
     d_tx.send(4).unwrap();
 
-    assert_eq!(Poll::Ready(Some(Ok(3))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(4))), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(3)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(4)), stream.poll_next_unpin(&mut cx));
 }
 
 #[test]
@@ -166,7 +168,7 @@ fn test_push_front_negative() {
     c_tx.send(3).unwrap();
 
     // These should all be received in reverse order
-    assert_eq!(Poll::Ready(Some(Ok(3))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(2))), stream.poll_next_unpin(&mut cx));
-    assert_eq!(Poll::Ready(Some(Ok(1))), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(3)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(2)), stream.poll_next_unpin(&mut cx));
+    assert_eq!(PollNext::Item(Ok(1)), stream.poll_next_unpin(&mut cx));
 }

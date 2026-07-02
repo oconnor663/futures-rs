@@ -1,7 +1,7 @@
 use core::fmt;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 use futures_core::future::{Future, TryFuture};
-use futures_core::ready;
 use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
@@ -54,12 +54,20 @@ where
         let mut this = self.project();
         loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
-                ready!(fut.try_poll(cx))?;
+                match fut.try_poll(cx) {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                }
                 this.future.set(None);
             } else {
-                match ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                    Some(e) => this.future.set(Some((this.f)(e))),
-                    None => break,
+                match this.stream.as_mut().try_poll_next(cx) {
+                    PollNext::Item(Ok(e)) => this.future.set(Some((this.f)(e))),
+                    PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => break,
                 }
             }
         }

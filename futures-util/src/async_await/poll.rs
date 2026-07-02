@@ -10,7 +10,7 @@ use futures_core::task::{Context, Poll};
 /// It is also gated behind the `async-await` feature of this library, which is
 /// activated by default.
 ///
-/// If you need the result of polling a [`Stream`](crate::stream::Stream),
+/// If you need the result of polling a [`AsyncIterator`](crate::stream::AsyncIterator),
 /// you can use this macro with the [`next`](crate::stream::StreamExt::next) method:
 /// `poll!(stream.next())`.
 #[macro_export]

@@ -4,6 +4,7 @@
 //! library is activated, and it is activated by default.
 
 use crate::task::AtomicWaker;
+use alloc::collections::VecDeque;
 use alloc::sync::{Arc, Weak};
 use core::cell::UnsafeCell;
 use core::fmt::{self, Debug};
@@ -15,7 +16,8 @@ use core::ptr;
 use core::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicPtr};
 use futures_core::future::Future;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_task::{FutureObj, LocalFutureObj, LocalSpawn, Spawn, SpawnError};
 
@@ -45,7 +47,7 @@ use self::ready_to_run_queue::{Dequeue, ReadyToRunQueue};
 /// iterator of futures into a [`FuturesUnordered`], or by
 /// [`push`](FuturesUnordered::push)ing futures onto an existing
 /// [`FuturesUnordered`]. When new futures are added,
-/// [`poll_next`](Stream::poll_next) must be called in order to begin receiving
+/// [`poll_next`](AsyncIterator::poll_next) must be called in order to begin receiving
 /// wake-ups for new futures.
 ///
 /// Note that you can create a ready-made [`FuturesUnordered`] via the
@@ -55,15 +57,26 @@ use self::ready_to_run_queue::{Dequeue, ReadyToRunQueue};
 /// This type is only available when the `std` or `alloc` feature of this
 /// library is activated, and it is activated by default.
 #[must_use = "streams do nothing unless polled"]
-pub struct FuturesUnordered<Fut> {
+pub struct FuturesUnordered<Fut: Future> {
     ready_to_run_queue: Arc<ReadyToRunQueue<Fut>>,
     head_all: AtomicPtr<Task<Fut>>,
     is_terminated: AtomicBool,
+    ready_outputs: VecDeque<Fut::Output>,
 }
 
-unsafe impl<Fut: Send> Send for FuturesUnordered<Fut> {}
-unsafe impl<Fut: Send + Sync> Sync for FuturesUnordered<Fut> {}
-impl<Fut> Unpin for FuturesUnordered<Fut> {}
+unsafe impl<Fut> Send for FuturesUnordered<Fut>
+where
+    Fut: Future + Send,
+    Fut::Output: Send,
+{
+}
+unsafe impl<Fut> Sync for FuturesUnordered<Fut>
+where
+    Fut: Future + Send + Sync,
+    Fut::Output: Send,
+{
+}
+impl<Fut: Future> Unpin for FuturesUnordered<Fut> {}
 
 impl Spawn for FuturesUnordered<FutureObj<'_, ()>> {
     fn spawn_obj(&self, future_obj: FutureObj<'static, ()>) -> Result<(), SpawnError> {
@@ -104,17 +117,17 @@ impl LocalSpawn for FuturesUnordered<LocalFutureObj<'_, ()>> {
 // notification is received, the task will only be inserted into the ready to
 // run queue if it isn't inserted already.
 
-impl<Fut> Default for FuturesUnordered<Fut> {
+impl<Fut: Future> Default for FuturesUnordered<Fut> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<Fut> FuturesUnordered<Fut> {
+impl<Fut: Future> FuturesUnordered<Fut> {
     /// Constructs a new, empty [`FuturesUnordered`].
     ///
     /// The returned [`FuturesUnordered`] does not contain any futures.
-    /// In this state, [`FuturesUnordered::poll_next`](Stream::poll_next) will
+    /// In this state, [`FuturesUnordered::poll_next`](AsyncIterator::poll_next) will
     /// return [`Poll::Ready(None)`](Poll::Ready).
     pub fn new() -> Self {
         let stub = Arc::new(Task {
@@ -139,6 +152,7 @@ impl<Fut> FuturesUnordered<Fut> {
             head_all: AtomicPtr::new(ptr::null_mut()),
             ready_to_run_queue,
             is_terminated: AtomicBool::new(false),
+            ready_outputs: VecDeque::new(),
         }
     }
 
@@ -146,12 +160,22 @@ impl<Fut> FuturesUnordered<Fut> {
     ///
     /// This represents the total number of in-flight futures.
     pub fn len(&self) -> usize {
-        let (_, len) = self.atomic_load_head_and_len_all();
-        len
+        self.in_progress_len() + self.ready_outputs.len()
     }
 
     /// Returns `true` if the set contains no futures.
     pub fn is_empty(&self) -> bool {
+        // Relaxed ordering can be used here since we don't need to read from
+        // the head pointer, only check whether it is null.
+        self.ready_outputs.is_empty() && self.in_progress_is_empty()
+    }
+
+    fn in_progress_len(&self) -> usize {
+        let (_, len) = self.atomic_load_head_and_len_all();
+        len
+    }
+
+    fn in_progress_is_empty(&self) -> bool {
         // Relaxed ordering can be used here since we don't need to read from
         // the head pointer, only check whether it is null.
         self.head_all.load(Relaxed).is_null()
@@ -161,7 +185,7 @@ impl<Fut> FuturesUnordered<Fut> {
     ///
     /// This method adds the given future to the set. This method will not
     /// call [`poll`](core::future::Future::poll) on the submitted future. The caller must
-    /// ensure that [`FuturesUnordered::poll_next`](Stream::poll_next) is called
+    /// ensure that [`FuturesUnordered::poll_next`](AsyncIterator::poll_next) is called
     /// in order to receive wake-up notifications for the given future.
     pub fn push(&self, future: Fut) {
         let task = Arc::new(Task {
@@ -392,13 +416,9 @@ impl<Fut> FuturesUnordered<Fut> {
         // this `FuturesUnordered`, so we can make use of its value here.
         Arc::as_ptr(&self.ready_to_run_queue.stub) as *mut _
     }
-}
 
-impl<Fut: Future> Stream for FuturesUnordered<Fut> {
-    type Item = Fut::Output;
-
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let len = self.len();
+    fn poll_next_in_progress(&mut self, cx: &mut Context<'_>) -> PollNext<Fut::Output> {
+        let len = self.in_progress_len();
 
         // Keep track of how many child futures we have polled,
         // in case we want to forcibly yield.
@@ -413,13 +433,13 @@ impl<Fut: Future> Stream for FuturesUnordered<Fut> {
             // expects
             let task = match unsafe { self.ready_to_run_queue.dequeue() } {
                 Dequeue::Empty => {
-                    if self.is_empty() {
+                    if self.in_progress_is_empty() {
                         // We can only consider ourselves terminated once we
                         // have yielded a `None`
                         *self.is_terminated.get_mut() = true;
-                        return Poll::Ready(None);
+                        return PollNext::Done;
                     } else {
-                        return Poll::Pending;
+                        return PollNext::Pending;
                     }
                 }
                 Dequeue::Inconsistent => {
@@ -427,7 +447,7 @@ impl<Fut: Future> Stream for FuturesUnordered<Fut> {
                     // spinning a few times... but for now, just yield using the
                     // task system.
                     cx.waker().wake_by_ref();
-                    return Poll::Pending;
+                    return PollNext::Pending;
                 }
                 Dequeue::Data(task) => task,
             };
@@ -487,12 +507,12 @@ impl<Fut: Future> Stream for FuturesUnordered<Fut> {
             // * We unlink the task from our internal queue to preemptively
             //   assume it'll panic, in which case we'll want to discard it
             //   regardless.
-            struct Bomb<'a, Fut> {
+            struct Bomb<'a, Fut: Future> {
                 queue: &'a mut FuturesUnordered<Fut>,
                 task: Option<Arc<Task<Fut>>>,
             }
 
-            impl<Fut> Drop for Bomb<'_, Fut> {
+            impl<Fut: Future> Drop for Bomb<'_, Fut> {
                 fn drop(&mut self) {
                     if let Some(task) = self.task.take() {
                         self.queue.release_task(task);
@@ -544,11 +564,33 @@ impl<Fut: Future> Stream for FuturesUnordered<Fut> {
                     // the problem: https://github.com/rust-lang/futures-rs/pull/2333)
                     if yielded >= 2 || polled == len {
                         cx.waker().wake_by_ref();
-                        return Poll::Pending;
+                        return PollNext::Pending;
                     }
                     continue;
                 }
-                Poll::Ready(output) => return Poll::Ready(Some(output)),
+                Poll::Ready(output) => return PollNext::Item(output),
+            }
+        }
+    }
+}
+
+impl<Fut: Future> AsyncIterator for FuturesUnordered<Fut> {
+    type Item = Fut::Output;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        if let Some(output) = self.ready_outputs.pop_front() {
+            return PollNext::Item(output);
+        }
+
+        self.poll_next_in_progress(cx)
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            match self.poll_next_in_progress(cx) {
+                PollNext::Item(output) => self.ready_outputs.push_back(output),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(()),
             }
         }
     }
@@ -559,27 +601,27 @@ impl<Fut: Future> Stream for FuturesUnordered<Fut> {
     }
 }
 
-impl<Fut> Debug for FuturesUnordered<Fut> {
+impl<Fut: Future> Debug for FuturesUnordered<Fut> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "FuturesUnordered {{ ... }}")
     }
 }
 
-impl<Fut> FuturesUnordered<Fut> {
+impl<Fut: Future> FuturesUnordered<Fut> {
     /// Clears the set, removing all futures.
     pub fn clear(&mut self) {
         *self = Self::new();
     }
 }
 
-impl<Fut> Drop for FuturesUnordered<Fut> {
+impl<Fut: Future> Drop for FuturesUnordered<Fut> {
     fn drop(&mut self) {
         // Before the strong reference to the queue is dropped we need all
         // futures to be dropped. See note at the bottom of this method.
         //
         // If there is a panic before this completes, we leak the queue.
-        struct LeakQueueOnDrop<'a, Fut>(&'a mut FuturesUnordered<Fut>);
-        impl<Fut> Drop for LeakQueueOnDrop<'_, Fut> {
+        struct LeakQueueOnDrop<'a, Fut: Future>(&'a mut FuturesUnordered<Fut>);
+        impl<Fut: Future> Drop for LeakQueueOnDrop<'_, Fut> {
             fn drop(&mut self) {
                 mem::forget(Arc::clone(&self.0.ready_to_run_queue));
             }
@@ -611,7 +653,7 @@ impl<Fut> Drop for FuturesUnordered<Fut> {
     }
 }
 
-impl<'a, Fut: Unpin> IntoIterator for &'a FuturesUnordered<Fut> {
+impl<'a, Fut: Future + Unpin> IntoIterator for &'a FuturesUnordered<Fut> {
     type Item = &'a Fut;
     type IntoIter = Iter<'a, Fut>;
 
@@ -620,7 +662,7 @@ impl<'a, Fut: Unpin> IntoIterator for &'a FuturesUnordered<Fut> {
     }
 }
 
-impl<'a, Fut: Unpin> IntoIterator for &'a mut FuturesUnordered<Fut> {
+impl<'a, Fut: Future + Unpin> IntoIterator for &'a mut FuturesUnordered<Fut> {
     type Item = &'a mut Fut;
     type IntoIter = IterMut<'a, Fut>;
 
@@ -629,7 +671,7 @@ impl<'a, Fut: Unpin> IntoIterator for &'a mut FuturesUnordered<Fut> {
     }
 }
 
-impl<Fut: Unpin> IntoIterator for FuturesUnordered<Fut> {
+impl<Fut: Future + Unpin> IntoIterator for FuturesUnordered<Fut> {
     type Item = Fut;
     type IntoIter = IntoIter<Fut>;
 
@@ -643,7 +685,7 @@ impl<Fut: Unpin> IntoIterator for FuturesUnordered<Fut> {
     }
 }
 
-impl<Fut> FromIterator<Fut> for FuturesUnordered<Fut> {
+impl<Fut: Future> FromIterator<Fut> for FuturesUnordered<Fut> {
     fn from_iter<I>(iter: I) -> Self
     where
         I: IntoIterator<Item = Fut>,
@@ -658,11 +700,11 @@ impl<Fut> FromIterator<Fut> for FuturesUnordered<Fut> {
 
 impl<Fut: Future> FusedStream for FuturesUnordered<Fut> {
     fn is_terminated(&self) -> bool {
-        self.is_terminated.load(Relaxed)
+        self.ready_outputs.is_empty() && self.is_terminated.load(Relaxed)
     }
 }
 
-impl<Fut> Extend<Fut> for FuturesUnordered<Fut> {
+impl<Fut: Future> Extend<Fut> for FuturesUnordered<Fut> {
     fn extend<I>(&mut self, iter: I)
     where
         I: IntoIterator<Item = Fut>,

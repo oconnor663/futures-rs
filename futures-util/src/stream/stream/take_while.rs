@@ -1,17 +1,17 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`take_while`](super::StreamExt::take_while) method.
+    /// AsyncIterator for the [`take_while`](super::StreamExt::take_while) method.
     #[must_use = "streams do nothing unless polled"]
-    pub struct TakeWhile<St: Stream, Fut, F> {
+    pub struct TakeWhile<St: AsyncIterator, Fut, F> {
         #[pin]
         stream: St,
         f: F,
@@ -24,7 +24,7 @@ pin_project! {
 
 impl<St, Fut, F> fmt::Debug for TakeWhile<St, Fut, F>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
     Fut: fmt::Debug,
 {
@@ -40,7 +40,7 @@ where
 
 impl<St, Fut, F> TakeWhile<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -51,39 +51,59 @@ where
     delegate_access_inner!(stream, St, ());
 }
 
-impl<St, Fut, F> Stream for TakeWhile<St, Fut, F>
+impl<St, Fut, F> AsyncIterator for TakeWhile<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<St::Item> {
         if self.done_taking {
-            return Poll::Ready(None);
+            return PollNext::Done;
         }
 
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.pending_fut.as_mut().as_pin_mut() {
-                let take = ready!(fut.poll(cx));
+                let take = match fut.poll(cx) {
+                    Poll::Ready(take) => take,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        break PollNext::Pending;
+                    }
+                };
                 let item = this.pending_item.take();
                 this.pending_fut.set(None);
                 if take {
-                    break item;
+                    break PollNext::Item(item.unwrap());
                 } else {
                     *this.done_taking = true;
-                    break None;
+                    break PollNext::Done;
                 }
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                this.pending_fut.set(Some((this.f)(&item)));
-                *this.pending_item = Some(item);
             } else {
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => {
+                        this.pending_fut.set(Some((this.f)(&item)));
+                        *this.pending_item = Some(item);
+                    }
+                    PollNext::Pending => break PollNext::Pending,
+                    PollNext::Done => break PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.pending_fut.is_none());
+        if *this.done_taking {
+            Poll::Ready(())
+        } else {
+            this.stream.poll_progress(cx)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -116,7 +136,7 @@ where
 #[cfg(feature = "sink")]
 impl<S, Fut, F, Item> Sink<Item> for TakeWhile<S, Fut, F>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
 {
     type Error = S::Error;
 

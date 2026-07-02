@@ -1,7 +1,9 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::executor::block_on_stream;
 use futures::future::{err, ok, TryFutureExt};
 use futures::sink::Sink;
-use futures::stream::Stream;
 use futures::stream::{self, StreamExt};
 use futures::task::{Context, Poll};
 use std::marker::PhantomData;
@@ -26,10 +28,14 @@ fn failed_future() {
         _marker: PhantomData<(T, E)>,
     }
 
-    impl<T, E> Stream for PanickingStream<T, E> {
+    impl<T, E> AsyncIterator for PanickingStream<T, E> {
         type Item = Result<T, E>;
 
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+            panic!()
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
             panic!()
         }
     }
@@ -45,9 +51,13 @@ fn failed_future() {
 fn assert_impls() {
     struct StreamSink<T, E, Item>(PhantomData<(T, E, Item)>);
 
-    impl<T, E, Item> Stream for StreamSink<T, E, Item> {
+    impl<T, E, Item> AsyncIterator for StreamSink<T, E, Item> {
         type Item = Result<T, E>;
-        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+            panic!()
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
             panic!()
         }
     }
@@ -68,9 +78,9 @@ fn assert_impls() {
         }
     }
 
-    fn assert_stream<S: Stream>(_: &S) {}
+    fn assert_stream<S: AsyncIterator>(_: &S) {}
     fn assert_sink<S: Sink<Item>, Item>(_: &S) {}
-    fn assert_stream_sink<S: Stream + Sink<Item>, Item>(_: &S) {}
+    fn assert_stream_sink<S: AsyncIterator + Sink<Item>, Item>(_: &S) {}
 
     let s = ok(StreamSink::<(), (), ()>(PhantomData)).try_flatten_stream();
     assert_stream(&s);

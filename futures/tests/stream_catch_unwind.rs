@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use futures::executor::block_on_stream;
 use futures::stream::{self, StreamExt};
 

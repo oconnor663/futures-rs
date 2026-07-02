@@ -101,7 +101,7 @@ pub use futures_core::future::{Future, TryFuture};
 pub use futures_util::future::{FutureExt, TryFutureExt};
 
 #[doc(no_inline)]
-pub use futures_core::stream::{Stream, TryStream};
+pub use futures_core::stream::TryStream;
 #[doc(no_inline)]
 pub use futures_util::stream::{StreamExt, TryStreamExt};
 
@@ -231,7 +231,7 @@ pub mod prelude {
 
     pub use crate::future::{self, Future, TryFuture};
     pub use crate::sink::{self, Sink};
-    pub use crate::stream::{self, Stream, TryStream};
+    pub use crate::stream::{self, TryStream};
 
     #[doc(no_inline)]
     #[allow(unreachable_pub)]

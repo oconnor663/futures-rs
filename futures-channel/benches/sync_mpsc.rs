@@ -1,14 +1,14 @@
-#![feature(test)]
+#![feature(async_iterator, test)]
 
 extern crate test;
 use crate::test::Bencher;
 
+use core::async_iter::{AsyncIterator, PollNext};
 use {
     futures::{
         channel::mpsc::{self, Sender, UnboundedSender},
-        ready,
         sink::Sink,
-        stream::{Stream, StreamExt},
+        stream::StreamExt,
         task::{Context, Poll},
     },
     futures_test::task::noop_context,
@@ -26,12 +26,12 @@ fn unbounded_1_tx(b: &mut Bencher) {
         // Result should be divided by 1000
         for i in 0..1000 {
             // Poll, not ready, park
-            assert_eq!(Poll::Pending, rx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Pending, rx.poll_next_unpin(&mut cx));
 
             UnboundedSender::unbounded_send(&tx, i).unwrap();
 
             // Now poll ready
-            assert_eq!(Poll::Ready(Some(i)), rx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Item(i), rx.poll_next_unpin(&mut cx));
         }
     })
 }
@@ -48,11 +48,11 @@ fn unbounded_100_tx(b: &mut Bencher) {
         // 1000 send/recv operations total, result should be divided by 1000
         for _ in 0..10 {
             for (i, x) in tx.iter().enumerate() {
-                assert_eq!(Poll::Pending, rx.poll_next_unpin(&mut cx));
+                assert_eq!(PollNext::Pending, rx.poll_next_unpin(&mut cx));
 
                 UnboundedSender::unbounded_send(x, i).unwrap();
 
-                assert_eq!(Poll::Ready(Some(i)), rx.poll_next_unpin(&mut cx));
+                assert_eq!(PollNext::Item(i), rx.poll_next_unpin(&mut cx));
             }
         }
     })
@@ -67,7 +67,7 @@ fn unbounded_uncontended(b: &mut Bencher) {
         for i in 0..1000 {
             UnboundedSender::unbounded_send(&tx, i).expect("send");
             // No need to create a task, because poll is not going to park.
-            assert_eq!(Poll::Ready(Some(i)), rx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Item(i), rx.poll_next_unpin(&mut cx));
         }
     })
 }
@@ -79,18 +79,26 @@ struct TestSender {
 }
 
 // Could be a Future, it doesn't matter
-impl Stream for TestSender {
+impl AsyncIterator for TestSender {
     type Item = u32;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let this = &mut *self;
         let mut tx = Pin::new(&mut this.tx);
 
-        ready!(tx.as_mut().poll_ready(cx)).unwrap();
+        match tx.as_mut().poll_ready(cx) {
+            Poll::Ready(result) => result.unwrap(),
+            Poll::Pending => return PollNext::Pending,
+        }
         tx.as_mut().start_send(this.last + 1).unwrap();
         this.last += 1;
         assert_eq!(Poll::Pending, tx.as_mut().poll_flush(cx));
-        Poll::Ready(Some(this.last))
+        PollNext::Item(this.last)
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = &mut *self;
+        Pin::new(&mut this.tx).poll_flush(cx).map(|result| result.unwrap())
     }
 }
 
@@ -104,9 +112,9 @@ fn bounded_1_tx(b: &mut Bencher) {
         let mut tx = TestSender { tx, last: 0 };
 
         for i in 0..1000 {
-            assert_eq!(Poll::Ready(Some(i + 1)), tx.poll_next_unpin(&mut cx));
-            assert_eq!(Poll::Pending, tx.poll_next_unpin(&mut cx));
-            assert_eq!(Poll::Ready(Some(i + 1)), rx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Item(i + 1), tx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Pending, tx.poll_next_unpin(&mut cx));
+            assert_eq!(PollNext::Item(i + 1), rx.poll_next_unpin(&mut cx));
         }
     })
 }
@@ -124,11 +132,11 @@ fn bounded_100_tx(b: &mut Bencher) {
         for i in 0..10 {
             for x in &mut tx {
                 // Send an item
-                assert_eq!(Poll::Ready(Some(i + 1)), x.poll_next_unpin(&mut cx));
+                assert_eq!(PollNext::Item(i + 1), x.poll_next_unpin(&mut cx));
                 // Then block
-                assert_eq!(Poll::Pending, x.poll_next_unpin(&mut cx));
+                assert_eq!(PollNext::Pending, x.poll_next_unpin(&mut cx));
                 // Recv the item
-                assert_eq!(Poll::Ready(Some(i + 1)), rx.poll_next_unpin(&mut cx));
+                assert_eq!(PollNext::Item(i + 1), rx.poll_next_unpin(&mut cx));
             }
         }
     })

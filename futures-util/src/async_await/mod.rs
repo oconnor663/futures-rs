@@ -4,7 +4,8 @@
 //! with `async`/`await` code.
 
 use futures_core::future::{FusedFuture, Future};
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::AsyncIterator;
+use futures_core::stream::FusedStream;
 
 #[macro_use]
 mod poll;
@@ -57,4 +58,4 @@ pub fn assert_fused_future<T: Future + FusedFuture>(_: &T) {}
 
 #[doc(hidden)]
 #[inline(always)]
-pub fn assert_fused_stream<T: Stream + FusedStream>(_: &T) {}
+pub fn assert_fused_stream<T: AsyncIterator + FusedStream>(_: &T) {}

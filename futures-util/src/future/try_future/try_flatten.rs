@@ -1,7 +1,8 @@
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future, TryFuture};
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
@@ -77,33 +78,52 @@ where
     }
 }
 
-impl<Fut> Stream for TryFlatten<Fut, Fut::Ok>
+impl<Fut> AsyncIterator for TryFlatten<Fut, Fut::Ok>
 where
     Fut: TryFuture,
     Fut::Ok: TryStream<Error = Fut::Error>,
 {
     type Item = Result<<Fut::Ok as TryStream>::Ok, Fut::Error>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(loop {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        loop {
+            match self.as_mut().project() {
+                TryFlattenProj::First { f } => match f.try_poll(cx) {
+                    Poll::Ready(Ok(f)) => self.set(Self::Second { f }),
+                    Poll::Ready(Err(e)) => {
+                        self.set(Self::Empty);
+                        break PollNext::Item(Err(e));
+                    }
+                    Poll::Pending => break PollNext::Pending,
+                },
+                TryFlattenProj::Second { f } => {
+                    match f.try_poll_next(cx) {
+                        item @ PollNext::Item(_) | item @ PollNext::Pending => break item,
+                        PollNext::Done => {
+                            self.set(Self::Empty);
+                            break PollNext::Done;
+                        }
+                    }
+                }
+                TryFlattenProj::Empty => break PollNext::Done,
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
             match self.as_mut().project() {
                 TryFlattenProj::First { f } => match ready!(f.try_poll(cx)) {
                     Ok(f) => self.set(Self::Second { f }),
-                    Err(e) => {
+                    Err(_) => {
                         self.set(Self::Empty);
-                        break Some(Err(e));
+                        break Poll::Ready(());
                     }
                 },
-                TryFlattenProj::Second { f } => {
-                    let output = ready!(f.try_poll_next(cx));
-                    if output.is_none() {
-                        self.set(Self::Empty);
-                    }
-                    break output;
-                }
-                TryFlattenProj::Empty => break None,
+                TryFlattenProj::Second { f } => break f.poll_progress(cx),
+                TryFlattenProj::Empty => break Poll::Ready(()),
             }
-        })
+        }
     }
 }
 

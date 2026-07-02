@@ -1,7 +1,8 @@
 use alloc::collections::VecDeque;
 use core::pin::Pin;
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
@@ -40,15 +41,19 @@ impl<Si: Sink<Item>, Item> Buffer<Si, Item> {
     }
 }
 
-// Forwarding impl of Stream from the underlying sink
-impl<S, Item> Stream for Buffer<S, Item>
+// Forwarding impl of AsyncIterator from the underlying sink
+impl<S, Item> AsyncIterator for Buffer<S, Item>
 where
-    S: Sink<Item> + Stream,
+    S: Sink<Item> + AsyncIterator,
 {
     type Item = S::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<S::Item> {
         self.project().sink.poll_next(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().sink.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

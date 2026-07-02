@@ -1,5 +1,6 @@
 use crate::sink::{SinkExt, SinkMapErr};
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::AsyncIterator;
+use futures_core::stream::FusedStream;
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
@@ -35,10 +36,10 @@ where
     delegate_sink!(sink, Item);
 }
 
-// Forwarding impl of Stream from the underlying sink
-impl<S, Item, E> Stream for SinkErrInto<S, Item, E>
+// Forwarding impl of AsyncIterator from the underlying sink
+impl<S, Item, E> AsyncIterator for SinkErrInto<S, Item, E>
 where
-    S: Sink<Item> + Stream,
+    S: Sink<Item> + AsyncIterator,
     S::Error: Into<E>,
 {
     type Item = S::Item;

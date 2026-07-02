@@ -2,15 +2,15 @@ use crate::fns::FnMut1;
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`filter_map`](super::StreamExt::filter_map) method.
+    /// AsyncIterator for the [`filter_map`](super::StreamExt::filter_map) method.
     #[must_use = "streams do nothing unless polled"]
     pub struct FilterMap<St, Fut, F> {
         #[pin]
@@ -36,7 +36,7 @@ where
 
 impl<St, Fut, F> FilterMap<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future,
 {
@@ -49,7 +49,7 @@ where
 
 impl<St, Fut, F, T> FusedStream for FilterMap<St, Fut, F>
 where
-    St: Stream + FusedStream,
+    St: AsyncIterator + FusedStream,
     F: FnMut1<St::Item, Output = Fut>,
     Fut: Future<Output = Option<T>>,
 {
@@ -58,32 +58,47 @@ where
     }
 }
 
-impl<St, Fut, F, T> Stream for FilterMap<St, Fut, F>
+impl<St, Fut, F, T> AsyncIterator for FilterMap<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut1<St::Item, Output = Fut>,
     Fut: Future<Output = Option<T>>,
 {
     type Item = T;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<T> {
         let mut this = self.project();
-        Poll::Ready(loop {
+        loop {
             if let Some(p) = this.pending.as_mut().as_pin_mut() {
                 // We have an item in progress, poll that until it's done
-                let item = ready!(p.poll(cx));
+                let item = match p.poll(cx) {
+                    Poll::Ready(item) => item,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        break PollNext::Pending;
+                    }
+                };
                 this.pending.set(None);
-                if item.is_some() {
-                    break item;
+                if let Some(item) = item {
+                    break PollNext::Item(item);
                 }
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                // No item in progress, but the stream is still going
-                this.pending.set(Some(this.f.call_mut(item)));
             } else {
-                // The stream is done
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => {
+                        // No item in progress, but the stream is still going
+                        this.pending.set(Some(this.f.call_mut(item)));
+                    }
+                    PollNext::Pending => break PollNext::Pending,
+                    PollNext::Done => break PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.pending.is_none());
+        this.stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -101,7 +116,7 @@ where
 #[cfg(feature = "sink")]
 impl<S, Fut, F, Item> Sink<Item> for FilterMap<S, Fut, F>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
     F: FnMut1<S::Item, Output = Fut>,
     Fut: Future,
 {

@@ -1,3 +1,5 @@
+#![feature(async_iterator)]
+
 use futures::future;
 use futures::stream;
 use futures_test::future::FutureTestExt;

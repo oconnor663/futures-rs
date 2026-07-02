@@ -1,5 +1,6 @@
+#![feature(async_iterator)]
 use futures::channel::mpsc;
-use futures::stream::Stream;
+use core::async_iter::AsyncIterator;
 
 #[test]
 fn unbounded_size_hint() {

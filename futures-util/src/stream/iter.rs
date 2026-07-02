@@ -1,9 +1,9 @@
 use super::assert_stream;
 use core::pin::Pin;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 
-/// Stream for the [`iter`] function.
+/// AsyncIterator for the [`iter`] function.
 #[derive(Debug, Clone)]
 #[must_use = "streams do nothing unless polled"]
 pub struct Iter<I> {
@@ -29,7 +29,7 @@ impl<I> Iter<I> {
 
 impl<I> Unpin for Iter<I> {}
 
-/// Converts an `Iterator` into a `Stream` which is always ready
+/// Converts an `Iterator` into a `AsyncIterator` which is always ready
 /// to yield the next value.
 ///
 /// Iterators in Rust don't express the ability to block, so this adapter
@@ -50,14 +50,21 @@ where
     assert_stream::<I::Item, _>(Iter { iter: i.into_iter() })
 }
 
-impl<I> Stream for Iter<I>
+impl<I> AsyncIterator for Iter<I>
 where
     I: Iterator,
 {
     type Item = I::Item;
 
-    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<I::Item>> {
-        Poll::Ready(self.iter.next())
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<I::Item> {
+        match self.iter.next() {
+            Some(item) => PollNext::Item(item),
+            None => PollNext::Done,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

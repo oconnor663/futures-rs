@@ -1,4 +1,5 @@
 use crate::task::{self as task03, ArcWake as ArcWake03, WakerRef};
+use core::async_iter::PollNext;
 use futures_01::{
     task as task01, Async as Async01, Future as Future01, Poll as Poll01, Stream as Stream01,
 };
@@ -19,7 +20,7 @@ use std::{mem, pin::Pin, sync::Arc, task::Context};
 /// Converts a futures 0.3 [`TryFuture`](futures_core::future::TryFuture) or
 /// [`TryStream`](futures_core::stream::TryStream) into a futures 0.1
 /// [`Future`](futures_01::future::Future) or
-/// [`Stream`](futures_01::stream::Stream).
+/// [`AsyncIterator`](futures_01::stream::AsyncIterator).
 #[derive(Debug, Clone, Copy)]
 #[must_use = "futures do nothing unless you `.await` or poll them"]
 pub struct Compat<T> {
@@ -47,13 +48,13 @@ impl<T> Compat<T> {
         Self { inner }
     }
 
-    /// Get a reference to 0.3 Future, Stream, AsyncRead, or AsyncWrite object
+    /// Get a reference to 0.3 Future, AsyncIterator, AsyncRead, or AsyncWrite object
     /// contained within.
     pub fn get_ref(&self) -> &T {
         &self.inner
     }
 
-    /// Get a mutable reference to 0.3 Future, Stream, AsyncRead, or AsyncWrite object
+    /// Get a mutable reference to 0.3 Future, AsyncIterator, AsyncRead, or AsyncWrite object
     /// contained within.
     pub fn get_mut(&mut self) -> &mut T {
         &mut self.inner
@@ -115,10 +116,11 @@ where
     type Error = St::Error;
 
     fn poll(&mut self) -> Poll01<Option<Self::Item>, Self::Error> {
-        with_context(self, |inner, cx| match inner.try_poll_next(cx)? {
-            task03::Poll::Ready(None) => Ok(Async01::Ready(None)),
-            task03::Poll::Ready(Some(t)) => Ok(Async01::Ready(Some(t))),
-            task03::Poll::Pending => Ok(Async01::NotReady),
+        with_context(self, |inner, cx| match inner.try_poll_next(cx) {
+            PollNext::Item(Ok(t)) => Ok(Async01::Ready(Some(t))),
+            PollNext::Item(Err(e)) => Err(e),
+            PollNext::Done => Ok(Async01::Ready(None)),
+            PollNext::Pending => Ok(Async01::NotReady),
         })
     }
 }

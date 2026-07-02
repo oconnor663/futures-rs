@@ -28,12 +28,12 @@ pub(crate) fn stream_select(input: TokenStream) -> Result<TokenStream, syn::Erro
                 None,
             }
 
-            impl<ITEM, #(#generic_idents),*> __futures_crate::stream::Stream for StreamEnum<#(#generic_idents),*>
-            where #(#generic_idents: __futures_crate::stream::Stream<Item=ITEM> + ::std::marker::Unpin,)*
+            impl<ITEM, #(#generic_idents),*> ::core::async_iter::AsyncIterator for StreamEnum<#(#generic_idents),*>
+            where #(#generic_idents: ::core::async_iter::AsyncIterator<Item=ITEM> + ::std::marker::Unpin,)*
             {
                 type Item = ITEM;
 
-                fn poll_next(mut self: ::std::pin::Pin<&mut Self>, cx: &mut __futures_crate::task::Context<'_>) -> __futures_crate::task::Poll<Option<Self::Item>> {
+                fn poll_next(mut self: ::std::pin::Pin<&mut Self>, cx: &mut __futures_crate::task::Context<'_>) -> ::core::async_iter::PollNext<Self::Item> {
                     match self.get_mut() {
                         #(
                             Self::#generic_idents(#generic_idents) => ::std::pin::Pin::new(#generic_idents).poll_next(cx)
@@ -41,14 +41,26 @@ pub(crate) fn stream_select(input: TokenStream) -> Result<TokenStream, syn::Erro
                         Self::None => panic!("StreamEnum::None should never be polled!"),
                     }
                 }
+
+                fn poll_progress(mut self: ::std::pin::Pin<&mut Self>, _cx: &mut __futures_crate::task::Context<'_>) -> __futures_crate::task::Poll<()> {
+                    // TODO(async_iterator): implement per-stream pending tracking and buffering.
+                    // The full implementation must avoid calling a child stream's `poll_progress`
+                    // after that child returned `Pending` from `poll_next`.
+                    match self.get_mut() {
+                        #(
+                            Self::#generic_idents(_) => __futures_crate::task::Poll::Ready(())
+                        ),*,
+                        Self::None => __futures_crate::task::Poll::Ready(()),
+                    }
+                }
             }
 
-            impl<ITEM, #(#generic_idents),*> __futures_crate::stream::Stream for StreamSelect<#(#generic_idents),*>
-            where #(#generic_idents: __futures_crate::stream::Stream<Item=ITEM> + ::std::marker::Unpin,)*
+            impl<ITEM, #(#generic_idents),*> ::core::async_iter::AsyncIterator for StreamSelect<#(#generic_idents),*>
+            where #(#generic_idents: ::core::async_iter::AsyncIterator<Item=ITEM> + ::std::marker::Unpin,)*
             {
                 type Item = ITEM;
 
-                fn poll_next(mut self: ::std::pin::Pin<&mut Self>, cx: &mut __futures_crate::task::Context<'_>) -> __futures_crate::task::Poll<Option<Self::Item>> {
+                fn poll_next(mut self: ::std::pin::Pin<&mut Self>, cx: &mut __futures_crate::task::Context<'_>) -> ::core::async_iter::PollNext<Self::Item> {
                     let Self(#(ref mut #field_idents),*) = self.get_mut();
                     #(
                         let mut #field_idents_2 = false;
@@ -62,14 +74,14 @@ pub(crate) fn stream_select(input: TokenStream) -> Result<TokenStream, syn::Erro
                             if let StreamEnum::None = s {
                                 continue;
                             } else {
-                                match __futures_crate::stream::Stream::poll_next(::std::pin::Pin::new(&mut s), cx) {
-                                    r @ __futures_crate::task::Poll::Ready(Some(_)) => {
+                                match ::core::async_iter::AsyncIterator::poll_next(::std::pin::Pin::new(&mut s), cx) {
+                                    r @ ::core::async_iter::PollNext::Item(_) => {
                                         return r;
                                     },
-                                    __futures_crate::task::Poll::Pending => {
+                                    ::core::async_iter::PollNext::Pending => {
                                         any_pending = true;
                                     },
-                                    __futures_crate::task::Poll::Ready(None) => {
+                                    ::core::async_iter::PollNext::Done => {
                                         match s {
                                             #(
                                                 StreamEnum::#generic_idents(_) => { #field_idents_2 = true; }
@@ -87,10 +99,16 @@ pub(crate) fn stream_select(input: TokenStream) -> Result<TokenStream, syn::Erro
                         }
                     )*
                     if any_pending {
-                        __futures_crate::task::Poll::Pending
+                        ::core::async_iter::PollNext::Pending
                     } else {
-                        __futures_crate::task::Poll::Ready(None)
+                        ::core::async_iter::PollNext::Done
                     }
+                }
+
+                fn poll_progress(self: ::std::pin::Pin<&mut Self>, _cx: &mut __futures_crate::task::Context<'_>) -> __futures_crate::task::Poll<()> {
+                    // TODO(async_iterator): this macro needs per-stream buffer slots and pending
+                    // flags, like `SelectWithStrategy`, before `poll_progress` can be correct.
+                    __futures_crate::task::Poll::Ready(())
                 }
 
                 fn size_hint(&self) -> (usize, Option<usize>) {

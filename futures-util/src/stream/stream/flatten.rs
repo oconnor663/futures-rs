@@ -1,13 +1,13 @@
 use core::pin::Pin;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`flatten`](super::StreamExt::flatten) method.
+    /// AsyncIterator for the [`flatten`](super::StreamExt::flatten) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct Flatten<St, U> {
@@ -29,35 +29,53 @@ impl<St, U> Flatten<St, U> {
 impl<St> FusedStream for Flatten<St, St::Item>
 where
     St: FusedStream,
-    St::Item: Stream,
+    St::Item: AsyncIterator,
 {
     fn is_terminated(&self) -> bool {
         self.next.is_none() && self.stream.is_terminated()
     }
 }
 
-impl<St> Stream for Flatten<St, St::Item>
+impl<St> AsyncIterator for Flatten<St, St::Item>
 where
-    St: Stream,
-    St::Item: Stream,
+    St: AsyncIterator,
+    St::Item: AsyncIterator,
 {
-    type Item = <St::Item as Stream>::Item;
+    type Item = <St::Item as AsyncIterator>::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
-        Poll::Ready(loop {
+        loop {
             if let Some(s) = this.next.as_mut().as_pin_mut() {
-                if let Some(item) = ready!(s.poll_next(cx)) {
-                    break Some(item);
-                } else {
-                    this.next.set(None);
+                match s.poll_next(cx) {
+                    PollNext::Item(item) => break PollNext::Item(item),
+                    PollNext::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        break PollNext::Pending;
+                    }
+                    PollNext::Done => this.next.set(None),
                 }
-            } else if let Some(s) = ready!(this.stream.as_mut().poll_next(cx)) {
-                this.next.set(Some(s));
             } else {
-                break None;
+                this.next.set(Some(ready_next!(this.stream.as_mut().poll_next(cx))));
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.next.is_none() {
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(s) => this.next.set(Some(s)),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(()),
+            }
+        }
+        let stream_progress = this.stream.as_mut().poll_progress(cx);
+        let next_progress = this.next.as_mut().as_pin_mut().unwrap().poll_progress(cx);
+        match (stream_progress, next_progress) {
+            (Poll::Ready(()), Poll::Ready(())) => Poll::Ready(()),
+            _ => Poll::Pending,
+        }
     }
 }
 
@@ -65,7 +83,7 @@ where
 #[cfg(feature = "sink")]
 impl<S, Item> Sink<Item> for Flatten<S, S::Item>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
 {
     type Error = S::Error;
 

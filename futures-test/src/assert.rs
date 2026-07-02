@@ -1,7 +1,7 @@
-use futures_core::stream::Stream;
+use core::async_iter::AsyncIterator;
 
 #[doc(hidden)]
-pub fn assert_is_unpin_stream<S: Stream + Unpin>(_: &mut S) {}
+pub fn assert_is_unpin_stream<S: AsyncIterator + Unpin>(_: &mut S) {}
 
 /// Assert that the next poll to the provided stream will return
 /// [`Poll::Pending`](futures_core::task::Poll::Pending).
@@ -9,6 +9,7 @@ pub fn assert_is_unpin_stream<S: Stream + Unpin>(_: &mut S) {}
 /// # Examples
 ///
 /// ```
+/// #![feature(async_iterator)]
 /// use core::pin::pin;
 ///
 /// use futures::stream;
@@ -31,8 +32,8 @@ macro_rules! assert_stream_pending {
         $crate::__private::assert::assert_is_unpin_stream(stream);
         let stream = $crate::__private::Pin::new(stream);
         let mut cx = $crate::task::noop_context();
-        let poll = $crate::__private::stream::Stream::poll_next(stream, &mut cx);
-        if poll.is_ready() {
+        let poll = $crate::__private::async_iter::AsyncIterator::poll_next(stream, &mut cx);
+        if !poll.is_pending() {
             panic!("assertion failed: stream is not pending");
         }
     }};
@@ -44,6 +45,7 @@ macro_rules! assert_stream_pending {
 /// # Examples
 ///
 /// ```
+/// #![feature(async_iterator)]
 /// use core::pin::pin;
 ///
 /// use futures::stream;
@@ -66,16 +68,16 @@ macro_rules! assert_stream_next {
         $crate::__private::assert::assert_is_unpin_stream(stream);
         let stream = $crate::__private::Pin::new(stream);
         let mut cx = $crate::task::noop_context();
-        match $crate::__private::stream::Stream::poll_next(stream, &mut cx) {
-            $crate::__private::task::Poll::Ready($crate::__private::Some(x)) => {
+        match $crate::__private::async_iter::AsyncIterator::poll_next(stream, &mut cx) {
+            $crate::__private::async_iter::PollNext::Item(x) => {
                 assert_eq!(x, $item);
             }
-            $crate::__private::task::Poll::Ready($crate::__private::None) => {
+            $crate::__private::async_iter::PollNext::Done => {
                 panic!(
                     "assertion failed: expected stream to provide item but stream is at its end"
                 );
             }
-            $crate::__private::task::Poll::Pending => {
+            $crate::__private::async_iter::PollNext::Pending => {
                 panic!("assertion failed: expected stream to provide item but stream wasn't ready");
             }
         }
@@ -89,6 +91,7 @@ macro_rules! assert_stream_next {
 /// # Examples
 ///
 /// ```
+/// #![feature(async_iterator)]
 /// use core::pin::pin;
 ///
 /// use futures::stream;
@@ -111,12 +114,12 @@ macro_rules! assert_stream_done {
         $crate::__private::assert::assert_is_unpin_stream(stream);
         let stream = $crate::__private::Pin::new(stream);
         let mut cx = $crate::task::noop_context();
-        match $crate::__private::stream::Stream::poll_next(stream, &mut cx) {
-            $crate::__private::task::Poll::Ready($crate::__private::Some(_)) => {
+        match $crate::__private::async_iter::AsyncIterator::poll_next(stream, &mut cx) {
+            $crate::__private::async_iter::PollNext::Item(_) => {
                 panic!("assertion failed: expected stream to be done but had more elements");
             }
-            $crate::__private::task::Poll::Ready($crate::__private::None) => {}
-            $crate::__private::task::Poll::Pending => {
+            $crate::__private::async_iter::PollNext::Done => {}
+            $crate::__private::async_iter::PollNext::Pending => {
                 panic!("assertion failed: expected stream to be done but was pending");
             }
         }

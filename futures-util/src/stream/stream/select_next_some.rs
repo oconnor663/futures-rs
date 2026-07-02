@@ -1,7 +1,7 @@
 use crate::stream::StreamExt;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
 use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 
@@ -31,12 +31,14 @@ impl<St: ?Sized + FusedStream + Unpin> Future for SelectNextSome<'_, St> {
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         assert!(!self.stream.is_terminated(), "SelectNextSome polled after terminated");
 
-        if let Some(item) = ready!(self.stream.poll_next_unpin(cx)) {
-            Poll::Ready(item)
-        } else {
-            debug_assert!(self.stream.is_terminated());
-            cx.waker().wake_by_ref();
-            Poll::Pending
+        match self.stream.poll_next_unpin(cx) {
+            PollNext::Item(item) => Poll::Ready(item),
+            PollNext::Pending => Poll::Pending,
+            PollNext::Done => {
+                debug_assert!(self.stream.is_terminated());
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
         }
     }
 }

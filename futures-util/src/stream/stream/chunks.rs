@@ -2,18 +2,18 @@ use crate::stream::Fuse;
 use alloc::vec::Vec;
 use core::mem;
 use core::pin::Pin;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`chunks`](super::StreamExt::chunks) method.
+    /// AsyncIterator for the [`chunks`](super::StreamExt::chunks) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Chunks<St: Stream> {
+    pub struct Chunks<St: AsyncIterator> {
         #[pin]
         stream: Fuse<St>,
         items: Vec<St::Item>,
@@ -21,7 +21,7 @@ pin_project! {
     }
 }
 
-impl<St: Stream> Chunks<St> {
+impl<St: AsyncIterator> Chunks<St> {
     pub(super) fn new(stream: St, capacity: usize) -> Self {
         assert!(capacity > 0);
 
@@ -40,35 +40,51 @@ impl<St: Stream> Chunks<St> {
     delegate_access_inner!(stream, St, (.));
 }
 
-impl<St: Stream> Stream for Chunks<St> {
+impl<St: AsyncIterator> AsyncIterator for Chunks<St> {
     type Item = Vec<St::Item>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.as_mut().project();
         loop {
-            match ready!(this.stream.as_mut().poll_next(cx)) {
+            match this.stream.as_mut().poll_next(cx) {
                 // Push the item into the buffer and check whether it is full.
                 // If so, replace our buffer with a new and empty one and return
                 // the full one.
-                Some(item) => {
+                PollNext::Item(item) => {
                     this.items.push(item);
                     if this.items.len() >= *this.cap {
-                        return Poll::Ready(Some(self.take()));
+                        return PollNext::Item(self.take());
                     }
                 }
+                PollNext::Pending => return PollNext::Pending,
 
                 // Since the underlying stream ran out of values, return what we
                 // have buffered, if we have anything.
-                None => {
-                    let last = if this.items.is_empty() {
-                        None
+                PollNext::Done => {
+                    return if this.items.is_empty() {
+                        PollNext::Done
                     } else {
                         let full_buf = mem::take(this.items);
-                        Some(full_buf)
+                        PollNext::Item(full_buf)
                     };
-
-                    return Poll::Ready(last);
                 }
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            let mut this = self.as_mut().project();
+            if this.items.len() >= *this.cap {
+                return this.stream.as_mut().poll_progress(cx);
+            }
+            if this.stream.is_done() {
+                return Poll::Ready(());
+            }
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(item) => this.items.push(item),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(()),
             }
         }
     }
@@ -95,7 +111,7 @@ impl<St: FusedStream> FusedStream for Chunks<St> {
 #[cfg(feature = "sink")]
 impl<S, Item> Sink<Item> for Chunks<S>
 where
-    S: Stream + Sink<Item>,
+    S: AsyncIterator + Sink<Item>,
 {
     type Error = S::Error;
 

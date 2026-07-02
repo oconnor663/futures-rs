@@ -3,16 +3,16 @@ use crate::unfold_state::UnfoldState;
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
-/// Creates a `Stream` from a seed and a closure returning a `Future`.
+/// Creates a `AsyncIterator` from a seed and a closure returning a `Future`.
 ///
-/// This function is the dual for the `Stream::fold()` adapter: while
-/// `Stream::fold()` reduces a `Stream` to one single value, `unfold()` creates a
-/// `Stream` from a seed value.
+/// This function is the dual for the `AsyncIterator::fold()` adapter: while
+/// `AsyncIterator::fold()` reduces a `AsyncIterator` to one single value, `unfold()` creates a
+/// `AsyncIterator` from a seed value.
 ///
 /// `unfold()` will call the provided closure with the provided seed, then wait
 /// for the returned `Future` to complete with `(a, b)`. It will then yield the
@@ -25,7 +25,7 @@ use pin_project_lite::pin_project;
 /// This function can typically be used when wanting to go from the "world of
 /// futures" to the "world of streams": the provided closure can build a
 /// `Future` using other library functions working on futures, and `unfold()`
-/// will turn it into a `Stream` by repeating the operation.
+/// will turn it into a `AsyncIterator` by repeating the operation.
 ///
 /// # Example
 ///
@@ -56,7 +56,7 @@ where
 }
 
 pin_project! {
-    /// Stream for the [`unfold`] function.
+    /// AsyncIterator for the [`unfold`] function.
     #[must_use = "streams do nothing unless polled"]
     pub struct Unfold<T, F, Fut> {
         f: F,
@@ -89,14 +89,14 @@ where
     }
 }
 
-impl<T, F, Fut, Item> Stream for Unfold<T, F, Fut>
+impl<T, F, Fut, Item> AsyncIterator for Unfold<T, F, Fut>
 where
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Option<(Item, T)>>,
 {
     type Item = Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
 
         if let Some(state) = this.state.as_mut().take_value() {
@@ -104,16 +104,25 @@ where
         }
 
         let step = match this.state.as_mut().project_future() {
-            Some(fut) => ready!(fut.poll(cx)),
+            Some(fut) => match fut.poll(cx) {
+                Poll::Ready(step) => step,
+                Poll::Pending => return PollNext::Pending,
+            },
             None => panic!("Unfold must not be polled after it returned `Poll::Ready(None)`"),
         };
 
         if let Some((item, next_state)) = step {
             this.state.set(UnfoldState::Value { value: next_state });
-            Poll::Ready(Some(item))
+            PollNext::Item(item)
         } else {
             this.state.set(UnfoldState::Empty);
-            Poll::Ready(None)
+            PollNext::Done
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        assert!(this.state.as_mut().project_future().is_none());
+        Poll::Ready(())
     }
 }

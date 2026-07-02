@@ -1,8 +1,11 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::channel::{mpsc, oneshot};
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{poll_fn, FutureExt};
 use futures::sink::{Sink, SinkExt};
-use futures::stream::{Stream, StreamExt};
+use futures::stream::StreamExt;
 use futures::task::{Context, Poll};
 use futures_channel::mpsc::{RecvError, TryRecvError};
 use futures_test::task::{new_count_waker, noop_context};
@@ -47,7 +50,7 @@ fn send_recv_no_buffer() {
         assert!(tx.as_mut().poll_ready(cx).is_pending());
 
         // Take the value
-        assert_eq!(rx.as_mut().poll_next(cx), Poll::Ready(Some(1)));
+        assert_eq!(rx.as_mut().poll_next(cx), PollNext::Item(1));
         assert!(tx.as_mut().poll_ready(cx).is_ready());
 
         // Send second message
@@ -56,7 +59,7 @@ fn send_recv_no_buffer() {
         assert!(tx.as_mut().poll_ready(cx).is_pending());
 
         // Take the value
-        assert_eq!(rx.as_mut().poll_next(cx), Poll::Ready(Some(2)));
+        assert_eq!(rx.as_mut().poll_next(cx), PollNext::Item(2));
         assert!(tx.as_mut().poll_ready(cx).is_ready());
 
         Poll::Ready(())
@@ -113,7 +116,7 @@ fn recv_close_gets_none() {
     block_on(poll_fn(move |cx| {
         rx.close();
 
-        assert_eq!(rx.poll_next_unpin(cx), Poll::Ready(None));
+        assert_eq!(rx.poll_next_unpin(cx), PollNext::Done);
         match tx.poll_ready(cx) {
             Poll::Pending | Poll::Ready(Ok(_)) => panic!(),
             Poll::Ready(Err(e)) => assert!(e.is_disconnected()),
@@ -129,7 +132,7 @@ fn tx_close_gets_none() {
 
     // Run on a task context
     block_on(poll_fn(move |cx| {
-        assert_eq!(rx.poll_next_unpin(cx), Poll::Ready(None));
+        assert_eq!(rx.poll_next_unpin(cx), PollNext::Done);
         Poll::Ready(())
     }));
 }
@@ -295,14 +298,14 @@ fn stress_receiver_multi_task_bounded_hard() {
                         // Just poll
                         let n = n.clone();
                         match rx.poll_next_unpin(&mut noop_context()) {
-                            Poll::Ready(Some(_)) => {
+                            PollNext::Item(_) => {
                                 n.fetch_add(1, Ordering::Relaxed);
                             }
-                            Poll::Ready(None) => {
+                            PollNext::Done => {
                                 *rx_opt = None;
                                 break;
                             }
-                            Poll::Pending => {}
+                            PollNext::Pending => {}
                         }
                     }
                 } else {
@@ -332,7 +335,7 @@ fn stress_receiver_multi_task_bounded_hard() {
 fn stress_drop_sender() {
     const ITER: usize = if cfg!(miri) { 100 } else { 10000 };
 
-    fn list() -> impl Stream<Item = i32> {
+    fn list() -> impl AsyncIterator<Item = i32> {
         let (tx, rx) = mpsc::channel(1);
         thread::spawn(move || {
             block_on(send_one_two_three(tx));

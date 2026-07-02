@@ -1,6 +1,7 @@
 use super::assert_stream;
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 
 /// An stream that repeats elements of type `A` endlessly by
@@ -16,11 +17,15 @@ pub struct RepeatWith<F> {
 
 impl<A, F: FnMut() -> A> Unpin for RepeatWith<F> {}
 
-impl<A, F: FnMut() -> A> Stream for RepeatWith<F> {
+impl<A, F: FnMut() -> A> AsyncIterator for RepeatWith<F> {
     type Item = A;
 
-    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        Poll::Ready(Some((&mut self.repeater)()))
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> PollNext<Self::Item> {
+        PollNext::Item((&mut self.repeater)())
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

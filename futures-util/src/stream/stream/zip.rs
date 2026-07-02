@@ -1,15 +1,16 @@
 use crate::stream::{Fuse, StreamExt};
 use core::cmp;
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`zip`](super::StreamExt::zip) method.
+    /// AsyncIterator for the [`zip`](super::StreamExt::zip) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Zip<St1: Stream, St2: Stream> {
+    pub struct Zip<St1: AsyncIterator, St2: AsyncIterator> {
         #[pin]
         stream1: Fuse<St1>,
         #[pin]
@@ -19,7 +20,7 @@ pin_project! {
     }
 }
 
-impl<St1: Stream, St2: Stream> Zip<St1, St2> {
+impl<St1: AsyncIterator, St2: AsyncIterator> Zip<St1, St2> {
     pub(super) fn new(stream1: St1, stream2: St2) -> Self {
         Self { stream1: stream1.fuse(), stream2: stream2.fuse(), queued1: None, queued2: None }
     }
@@ -60,45 +61,79 @@ impl<St1: Stream, St2: Stream> Zip<St1, St2> {
 
 impl<St1, St2> FusedStream for Zip<St1, St2>
 where
-    St1: Stream,
-    St2: Stream,
+    St1: AsyncIterator,
+    St2: AsyncIterator,
 {
     fn is_terminated(&self) -> bool {
         self.stream1.is_terminated() && self.stream2.is_terminated()
     }
 }
 
-impl<St1, St2> Stream for Zip<St1, St2>
+impl<St1, St2> AsyncIterator for Zip<St1, St2>
 where
-    St1: Stream,
-    St2: Stream,
+    St1: AsyncIterator,
+    St2: AsyncIterator,
 {
     type Item = (St1::Item, St2::Item);
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.project();
+        let mut stream1_pending = false;
+        let mut stream2_pending = false;
 
         if this.queued1.is_none() {
             match this.stream1.as_mut().poll_next(cx) {
-                Poll::Ready(Some(item1)) => *this.queued1 = Some(item1),
-                Poll::Ready(None) | Poll::Pending => {}
+                PollNext::Item(item1) => *this.queued1 = Some(item1),
+                PollNext::Pending => stream1_pending = true,
+                PollNext::Done => {}
             }
         }
         if this.queued2.is_none() {
             match this.stream2.as_mut().poll_next(cx) {
-                Poll::Ready(Some(item2)) => *this.queued2 = Some(item2),
-                Poll::Ready(None) | Poll::Pending => {}
+                PollNext::Item(item2) => *this.queued2 = Some(item2),
+                PollNext::Pending => stream2_pending = true,
+                PollNext::Done => {}
             }
         }
 
         if this.queued1.is_some() && this.queued2.is_some() {
             let pair = (this.queued1.take().unwrap(), this.queued2.take().unwrap());
-            Poll::Ready(Some(pair))
+            PollNext::Item(pair)
         } else if this.stream1.is_done() || this.stream2.is_done() {
-            Poll::Ready(None)
+            PollNext::Done
         } else {
-            Poll::Pending
+            if this.queued1.is_some() && !stream1_pending {
+                let _ = this.stream1.as_mut().poll_progress(cx);
+            }
+            if this.queued2.is_some() && !stream2_pending {
+                let _ = this.stream2.as_mut().poll_progress(cx);
+            }
+            PollNext::Pending
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        let mut progress = Poll::Ready(());
+        if this.queued1.is_none() {
+            match this.stream1.as_mut().poll_next(cx) {
+                PollNext::Item(item) => *this.queued1 = Some(item),
+                PollNext::Pending => progress = Poll::Pending,
+                PollNext::Done => {}
+            }
+        } else if this.stream1.as_mut().poll_progress(cx).is_pending() {
+            progress = Poll::Pending;
+        }
+        if this.queued2.is_none() {
+            match this.stream2.as_mut().poll_next(cx) {
+                PollNext::Item(item) => *this.queued2 = Some(item),
+                PollNext::Pending => progress = Poll::Pending,
+                PollNext::Done => {}
+            }
+        } else if this.stream2.as_mut().poll_progress(cx).is_pending() {
+            progress = Poll::Pending;
+        }
+        progress
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

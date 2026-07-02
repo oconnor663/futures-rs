@@ -1,8 +1,9 @@
-#![feature(test)]
+#![feature(async_iterator, test)]
 
 extern crate test;
 use crate::test::Bencher;
 
+use core::async_iter::PollNext;
 use futures::channel::oneshot;
 use futures::executor::block_on;
 use futures::future;
@@ -43,8 +44,8 @@ fn oneshot_streams(b: &mut Bencher) {
             let mut count = 0;
             loop {
                 match flatten.poll_next_unpin(cx) {
-                    Poll::Ready(None) => break,
-                    Poll::Ready(Some(_)) => {
+                    PollNext::Done => break,
+                    PollNext::Item(_) => {
                         count += 1;
                     }
                     _ => {}

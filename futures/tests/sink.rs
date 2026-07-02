@@ -1,10 +1,13 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::channel::{mpsc, oneshot};
 use futures::executor::block_on;
 use futures::future::{self, poll_fn, Future, FutureExt, TryFutureExt};
 use futures::never::Never;
 use futures::ready;
 use futures::sink::{self, Sink, SinkErrInto, SinkExt};
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, StreamExt};
 use futures::task::{self, ArcWake, Context, Poll, Waker};
 use futures_test::task::panic_context;
 use std::cell::{Cell, RefCell};
@@ -18,13 +21,13 @@ use std::sync::Arc;
 
 fn sassert_next<S>(s: &mut S, item: S::Item)
 where
-    S: Stream + Unpin,
+    S: AsyncIterator + Unpin,
     S::Item: Eq + fmt::Debug,
 {
     match s.poll_next_unpin(&mut panic_context()) {
-        Poll::Ready(None) => panic!("stream is at its end"),
-        Poll::Ready(Some(e)) => assert_eq!(e, item),
-        Poll::Pending => panic!("stream wasn't ready"),
+        PollNext::Done => panic!("stream is at its end"),
+        PollNext::Item(e) => assert_eq!(e, item),
+        PollNext::Pending => panic!("stream wasn't ready"),
     }
 }
 

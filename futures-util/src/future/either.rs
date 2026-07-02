@@ -1,7 +1,8 @@
 use core::pin::Pin;
 use core::task::{Context, Poll};
 use futures_core::future::{FusedFuture, Future};
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 
@@ -124,17 +125,24 @@ where
     }
 }
 
-impl<A, B> Stream for Either<A, B>
+impl<A, B> AsyncIterator for Either<A, B>
 where
-    A: Stream,
-    B: Stream<Item = A::Item>,
+    A: AsyncIterator,
+    B: AsyncIterator<Item = A::Item>,
 {
     type Item = A::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         match self.as_pin_mut() {
             Either::Left(x) => x.poll_next(cx),
             Either::Right(x) => x.poll_next(cx),
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.as_pin_mut() {
+            Either::Left(x) => x.poll_progress(cx),
+            Either::Right(x) => x.poll_progress(cx),
         }
     }
 

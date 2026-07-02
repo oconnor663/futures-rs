@@ -1,11 +1,12 @@
 //! An unbounded set of streams
 
+use alloc::collections::{vec_deque, VecDeque};
 use core::fmt::{self, Debug};
 use core::iter::FromIterator;
 use core::pin::Pin;
 
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 
 use super::assert_stream;
@@ -24,35 +25,43 @@ use crate::stream::{futures_unordered, FuturesUnordered, StreamExt, StreamFuture
 /// `select_all` function in the `stream` module, or you can start with an
 /// empty set with the `SelectAll::new` constructor.
 #[must_use = "streams do nothing unless polled"]
-pub struct SelectAll<St> {
+pub struct SelectAll<St: AsyncIterator + Unpin> {
     inner: FuturesUnordered<StreamFuture<St>>,
+    ready_items: VecDeque<ReadyItem<St>>,
 }
 
-impl<St: Debug> Debug for SelectAll<St> {
+struct ReadyItem<St: AsyncIterator> {
+    item: St::Item,
+    stream: St,
+}
+
+impl<St: AsyncIterator + Unpin> Unpin for SelectAll<St> {}
+
+impl<St: AsyncIterator + Unpin + Debug> Debug for SelectAll<St> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "SelectAll {{ ... }}")
     }
 }
 
-impl<St: Stream + Unpin> SelectAll<St> {
+impl<St: AsyncIterator + Unpin> SelectAll<St> {
     /// Constructs a new, empty `SelectAll`
     ///
     /// The returned `SelectAll` does not contain any streams and, in this
     /// state, `SelectAll::poll` will return `Poll::Ready(None)`.
     pub fn new() -> Self {
-        Self { inner: FuturesUnordered::new() }
+        Self { inner: FuturesUnordered::new(), ready_items: VecDeque::new() }
     }
 
     /// Returns the number of streams contained in the set.
     ///
     /// This represents the total number of in-flight streams.
     pub fn len(&self) -> usize {
-        self.inner.len()
+        self.inner.len() + self.ready_items.len()
     }
 
     /// Returns `true` if the set contains no streams
     pub fn is_empty(&self) -> bool {
-        self.inner.is_empty()
+        self.inner.is_empty() && self.ready_items.is_empty()
     }
 
     /// Push a stream into the set.
@@ -67,55 +76,82 @@ impl<St: Stream + Unpin> SelectAll<St> {
 
     /// Returns an iterator that allows inspecting each stream in the set.
     pub fn iter(&self) -> Iter<'_, St> {
-        Iter(self.inner.iter())
+        Iter { inner: self.inner.iter(), ready: self.ready_items.iter() }
     }
 
     /// Returns an iterator that allows modifying each stream in the set.
     pub fn iter_mut(&mut self) -> IterMut<'_, St> {
-        IterMut(self.inner.iter_mut())
+        IterMut { inner: self.inner.iter_mut(), ready: self.ready_items.iter_mut() }
     }
 
     /// Clears the set, removing all streams.
     pub fn clear(&mut self) {
-        self.inner.clear()
+        self.inner.clear();
+        self.ready_items.clear();
     }
 }
 
-impl<St: Stream + Unpin> Default for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> Default for SelectAll<St> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<St: Stream + Unpin> Stream for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> AsyncIterator for SelectAll<St> {
     type Item = St::Item;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        if let Some(ready) = self.ready_items.pop_front() {
+            self.push(ready.stream);
+            return PollNext::Item(ready.item);
+        }
+
         loop {
-            match ready!(self.inner.poll_next_unpin(cx)) {
-                Some((Some(item), remaining)) => {
+            match self.inner.poll_next_unpin(cx) {
+                PollNext::Item((Some(item), remaining)) => {
                     self.push(remaining);
-                    return Poll::Ready(Some(item));
+                    return PollNext::Item(item);
                 }
-                Some((None, _)) => {
+                PollNext::Item((None, _)) => {
                     // `FuturesUnordered` thinks it isn't terminated
                     // because it yielded a Some.
                     // We do not return, but poll `FuturesUnordered`
                     // in the next loop iteration.
                 }
-                None => return Poll::Ready(None),
+                PollNext::Pending => return PollNext::Pending,
+                PollNext::Done => return PollNext::Done,
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut progress = Poll::Ready(());
+        for ready in self.ready_items.iter_mut() {
+            if Pin::new(&mut ready.stream).poll_progress(cx).is_pending() {
+                progress = Poll::Pending;
+            }
+        }
+
+        loop {
+            match self.inner.poll_next_unpin(cx) {
+                PollNext::Item((Some(item), remaining)) => {
+                    self.ready_items.push_back(ReadyItem { item, stream: remaining });
+                }
+                PollNext::Item((None, _)) => {}
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return progress,
             }
         }
     }
 }
 
-impl<St: Stream + Unpin> FusedStream for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> FusedStream for SelectAll<St> {
     fn is_terminated(&self) -> bool {
-        self.inner.is_terminated()
+        self.ready_items.is_empty() && self.inner.is_terminated()
     }
 }
 
-/// Convert a list of streams into a `Stream` of results from the streams.
+/// Convert a list of streams into a `AsyncIterator` of results from the streams.
 ///
 /// This essentially takes a list of streams (e.g. a vector, an iterator, etc.)
 /// and bundles them together into a single stream.
@@ -130,7 +166,7 @@ impl<St: Stream + Unpin> FusedStream for SelectAll<St> {
 pub fn select_all<I>(streams: I) -> SelectAll<I::Item>
 where
     I: IntoIterator,
-    I::Item: Stream + Unpin,
+    I::Item: AsyncIterator + Unpin,
 {
     let mut set = SelectAll::new();
 
@@ -138,16 +174,16 @@ where
         set.push(stream);
     }
 
-    assert_stream::<<I::Item as Stream>::Item, _>(set)
+    assert_stream::<<I::Item as AsyncIterator>::Item, _>(set)
 }
 
-impl<St: Stream + Unpin> FromIterator<St> for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> FromIterator<St> for SelectAll<St> {
     fn from_iter<T: IntoIterator<Item = St>>(iter: T) -> Self {
         select_all(iter)
     }
 }
 
-impl<St: Stream + Unpin> Extend<St> for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> Extend<St> for SelectAll<St> {
     fn extend<T: IntoIterator<Item = St>>(&mut self, iter: T) {
         for st in iter {
             self.push(st)
@@ -155,16 +191,16 @@ impl<St: Stream + Unpin> Extend<St> for SelectAll<St> {
     }
 }
 
-impl<St: Stream + Unpin> IntoIterator for SelectAll<St> {
+impl<St: AsyncIterator + Unpin> IntoIterator for SelectAll<St> {
     type Item = St;
     type IntoIter = IntoIter<St>;
 
     fn into_iter(self) -> Self::IntoIter {
-        IntoIter(self.inner.into_iter())
+        IntoIter { inner: self.inner.into_iter(), ready: self.ready_items.into_iter() }
     }
 }
 
-impl<'a, St: Stream + Unpin> IntoIterator for &'a SelectAll<St> {
+impl<'a, St: AsyncIterator + Unpin> IntoIterator for &'a SelectAll<St> {
     type Item = &'a St;
     type IntoIter = Iter<'a, St>;
 
@@ -173,7 +209,7 @@ impl<'a, St: Stream + Unpin> IntoIterator for &'a SelectAll<St> {
     }
 }
 
-impl<'a, St: Stream + Unpin> IntoIterator for &'a mut SelectAll<St> {
+impl<'a, St: AsyncIterator + Unpin> IntoIterator for &'a mut SelectAll<St> {
     type Item = &'a mut St;
     type IntoIter = IterMut<'a, St>;
 
@@ -183,67 +219,106 @@ impl<'a, St: Stream + Unpin> IntoIterator for &'a mut SelectAll<St> {
 }
 
 /// Immutable iterator over all streams in the unordered set.
-#[derive(Debug)]
-pub struct Iter<'a, St: Unpin>(futures_unordered::Iter<'a, StreamFuture<St>>);
+pub struct Iter<'a, St: AsyncIterator + Unpin> {
+    inner: futures_unordered::Iter<'a, StreamFuture<St>>,
+    ready: vec_deque::Iter<'a, ReadyItem<St>>,
+}
 
 /// Mutable iterator over all streams in the unordered set.
-#[derive(Debug)]
-pub struct IterMut<'a, St: Unpin>(futures_unordered::IterMut<'a, StreamFuture<St>>);
+pub struct IterMut<'a, St: AsyncIterator + Unpin> {
+    inner: futures_unordered::IterMut<'a, StreamFuture<St>>,
+    ready: vec_deque::IterMut<'a, ReadyItem<St>>,
+}
 
 /// Owned iterator over all streams in the unordered set.
-#[derive(Debug)]
-pub struct IntoIter<St: Unpin>(futures_unordered::IntoIter<StreamFuture<St>>);
+pub struct IntoIter<St: AsyncIterator + Unpin> {
+    inner: futures_unordered::IntoIter<StreamFuture<St>>,
+    ready: vec_deque::IntoIter<ReadyItem<St>>,
+}
 
-impl<'a, St: Stream + Unpin> Iterator for Iter<'a, St> {
+impl<St: AsyncIterator + Unpin> Debug for Iter<'_, St> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Iter {{ ... }}")
+    }
+}
+
+impl<St: AsyncIterator + Unpin> Debug for IterMut<'_, St> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IterMut {{ ... }}")
+    }
+}
+
+impl<St: AsyncIterator + Unpin> Debug for IntoIter<St> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IntoIter {{ ... }}")
+    }
+}
+
+impl<'a, St: AsyncIterator + Unpin> Iterator for Iter<'a, St> {
     type Item = &'a St;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let st = self.0.next()?;
-        let next = st.get_ref();
-        // This should always be true because FuturesUnordered removes completed futures.
-        debug_assert!(next.is_some());
-        next
+        if let Some(st) = self.inner.next() {
+            let next = st.get_ref();
+            // This should always be true because FuturesUnordered removes completed futures.
+            debug_assert!(next.is_some());
+            next
+        } else {
+            self.ready.next().map(|ready| &ready.stream)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        let (inner_lower, inner_upper) = self.inner.size_hint();
+        let ready_len = self.ready.len();
+        (inner_lower + ready_len, inner_upper.map(|upper| upper + ready_len))
     }
 }
 
-impl<St: Stream + Unpin> ExactSizeIterator for Iter<'_, St> {}
+impl<St: AsyncIterator + Unpin> ExactSizeIterator for Iter<'_, St> {}
 
-impl<'a, St: Stream + Unpin> Iterator for IterMut<'a, St> {
+impl<'a, St: AsyncIterator + Unpin> Iterator for IterMut<'a, St> {
     type Item = &'a mut St;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let st = self.0.next()?;
-        let next = st.get_mut();
-        // This should always be true because FuturesUnordered removes completed futures.
-        debug_assert!(next.is_some());
-        next
+        if let Some(st) = self.inner.next() {
+            let next = st.get_mut();
+            // This should always be true because FuturesUnordered removes completed futures.
+            debug_assert!(next.is_some());
+            next
+        } else {
+            self.ready.next().map(|ready| &mut ready.stream)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        let (inner_lower, inner_upper) = self.inner.size_hint();
+        let ready_len = self.ready.len();
+        (inner_lower + ready_len, inner_upper.map(|upper| upper + ready_len))
     }
 }
 
-impl<St: Stream + Unpin> ExactSizeIterator for IterMut<'_, St> {}
+impl<St: AsyncIterator + Unpin> ExactSizeIterator for IterMut<'_, St> {}
 
-impl<St: Stream + Unpin> Iterator for IntoIter<St> {
+impl<St: AsyncIterator + Unpin> Iterator for IntoIter<St> {
     type Item = St;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let st = self.0.next()?;
-        let next = st.into_inner();
-        // This should always be true because FuturesUnordered removes completed futures.
-        debug_assert!(next.is_some());
-        next
+        if let Some(st) = self.inner.next() {
+            let next = st.into_inner();
+            // This should always be true because FuturesUnordered removes completed futures.
+            debug_assert!(next.is_some());
+            next
+        } else {
+            self.ready.next().map(|ready| ready.stream)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
+        let (inner_lower, inner_upper) = self.inner.size_hint();
+        let ready_len = self.ready.len();
+        (inner_lower + ready_len, inner_upper.map(|upper| upper + ready_len))
     }
 }
 
-impl<St: Stream + Unpin> ExactSizeIterator for IntoIter<St> {}
+impl<St: AsyncIterator + Unpin> ExactSizeIterator for IntoIter<St> {}

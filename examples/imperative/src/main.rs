@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use futures::channel::mpsc;
 use futures::executor; //standard executors to provide a context for futures and streams
 use futures::executor::ThreadPool;

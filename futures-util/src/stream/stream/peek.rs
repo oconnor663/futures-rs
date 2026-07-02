@@ -5,28 +5,29 @@ use core::marker::PhantomData;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
 use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// A `Stream` that implements a `peek` method.
+    /// A `AsyncIterator` that implements a `peek` method.
     ///
     /// The `peek` method can be used to retrieve a reference
-    /// to the next `Stream::Item` if available. A subsequent
+    /// to the next `AsyncIterator::Item` if available. A subsequent
     /// call to `poll` will return the owned item.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Peekable<St: Stream> {
+    pub struct Peekable<St: AsyncIterator> {
         #[pin]
         stream: Fuse<St>,
         peeked: Option<St::Item>,
     }
 }
 
-impl<St: Stream> Peekable<St> {
+impl<St: AsyncIterator> Peekable<St> {
     pub(super) fn new(stream: St) -> Self {
         Self { stream: stream.fuse(), peeked: None }
     }
@@ -46,15 +47,17 @@ impl<St: Stream> Peekable<St> {
     pub fn poll_peek(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<&St::Item>> {
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if this.peeked.is_some() {
-                break this.peeked.as_ref();
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                *this.peeked = Some(item);
+                return Poll::Ready(this.peeked.as_ref());
             } else {
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => *this.peeked = Some(item),
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => return Poll::Ready(None),
+                }
             }
-        })
+        }
     }
 
     /// Produces a future which retrieves a mutable reference to the next item
@@ -96,15 +99,17 @@ impl<St: Stream> Peekable<St> {
     ) -> Poll<Option<&mut St::Item>> {
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if this.peeked.is_some() {
-                break this.peeked.as_mut();
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                *this.peeked = Some(item);
+                return Poll::Ready(this.peeked.as_mut());
             } else {
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => *this.peeked = Some(item),
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => return Poll::Ready(None),
+                }
             }
-        })
+        }
     }
 
     /// Creates a future which will consume and return the next value of this
@@ -194,21 +199,26 @@ impl<St: Stream> Peekable<St> {
     }
 }
 
-impl<St: Stream> FusedStream for Peekable<St> {
+impl<St: AsyncIterator> FusedStream for Peekable<St> {
     fn is_terminated(&self) -> bool {
         self.peeked.is_none() && self.stream.is_terminated()
     }
 }
 
-impl<S: Stream> Stream for Peekable<S> {
+impl<S: AsyncIterator> AsyncIterator for Peekable<S> {
     type Item = S::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let this = self.project();
         if let Some(item) = this.peeked.take() {
-            return Poll::Ready(Some(item));
+            return PollNext::Item(item);
         }
         this.stream.poll_next(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        this.stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -227,7 +237,7 @@ impl<S: Stream> Stream for Peekable<S> {
 #[cfg(feature = "sink")]
 impl<S, Item> Sink<Item> for Peekable<S>
 where
-    S: Sink<Item> + Stream,
+    S: Sink<Item> + AsyncIterator,
 {
     type Error = S::Error;
 
@@ -237,14 +247,14 @@ where
 pin_project! {
     /// Future for the [`Peekable::peek`](self::Peekable::peek) method.
     #[must_use = "futures do nothing unless polled"]
-    pub struct Peek<'a, St: Stream> {
+    pub struct Peek<'a, St: AsyncIterator> {
         inner: Option<Pin<&'a mut Peekable<St>>>,
     }
 }
 
 impl<St> fmt::Debug for Peek<'_, St>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -252,7 +262,7 @@ where
     }
 }
 
-impl<St: Stream> FusedFuture for Peek<'_, St> {
+impl<St: AsyncIterator> FusedFuture for Peek<'_, St> {
     fn is_terminated(&self) -> bool {
         self.inner.is_none()
     }
@@ -260,7 +270,7 @@ impl<St: Stream> FusedFuture for Peek<'_, St> {
 
 impl<'a, St> Future for Peek<'a, St>
 where
-    St: Stream,
+    St: AsyncIterator,
 {
     type Output = Option<&'a St::Item>;
 
@@ -279,14 +289,14 @@ where
 pin_project! {
     /// Future for the [`Peekable::peek_mut`](self::Peekable::peek_mut) method.
     #[must_use = "futures do nothing unless polled"]
-    pub struct PeekMut<'a, St: Stream> {
+    pub struct PeekMut<'a, St: AsyncIterator> {
         inner: Option<Pin<&'a mut Peekable<St>>>,
     }
 }
 
 impl<St> fmt::Debug for PeekMut<'_, St>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -294,7 +304,7 @@ where
     }
 }
 
-impl<St: Stream> FusedFuture for PeekMut<'_, St> {
+impl<St: AsyncIterator> FusedFuture for PeekMut<'_, St> {
     fn is_terminated(&self) -> bool {
         self.inner.is_none()
     }
@@ -302,7 +312,7 @@ impl<St: Stream> FusedFuture for PeekMut<'_, St> {
 
 impl<'a, St> Future for PeekMut<'a, St>
 where
-    St: Stream,
+    St: AsyncIterator,
 {
     type Output = Option<&'a mut St::Item>;
 
@@ -321,14 +331,14 @@ where
 pin_project! {
     /// Future for the [`Peekable::next_if`](self::Peekable::next_if) method.
     #[must_use = "futures do nothing unless polled"]
-    pub struct NextIf<'a, St: Stream, F> {
+    pub struct NextIf<'a, St: AsyncIterator, F> {
         inner: Option<(Pin<&'a mut Peekable<St>>, F)>,
     }
 }
 
 impl<St, F> fmt::Debug for NextIf<'_, St, F>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -339,7 +349,7 @@ where
 #[allow(single_use_lifetimes)] // https://github.com/rust-lang/rust/issues/55058
 impl<St, F> FusedFuture for NextIf<'_, St, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: for<'a> FnOnce1<&'a St::Item, Output = bool>,
 {
     fn is_terminated(&self) -> bool {
@@ -350,7 +360,7 @@ where
 #[allow(single_use_lifetimes)] // https://github.com/rust-lang/rust/issues/55058
 impl<St, F> Future for NextIf<'_, St, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: for<'a> FnOnce1<&'a St::Item, Output = bool>,
 {
     type Output = Option<St::Item>;
@@ -358,18 +368,24 @@ where
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let inner = self.project().inner;
         if let Some((peekable, _)) = inner {
-            let res = ready!(peekable.as_mut().poll_next(cx));
+            let res = match peekable.as_mut().poll_next(cx) {
+                PollNext::Item(item) => item,
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => {
+                    inner.take();
+                    return Poll::Ready(None);
+                }
+            };
 
             let (peekable, func) = inner.take().unwrap();
-            match res {
-                Some(ref matched) if func.call_once(matched) => Poll::Ready(res),
-                other => {
+            if func.call_once(&res) {
+                Poll::Ready(Some(res))
+            } else {
                     let peekable = peekable.project();
                     // Since we called `self.next()`, we consumed `self.peeked`.
                     assert!(peekable.peeked.is_none());
-                    *peekable.peeked = other;
+                *peekable.peeked = Some(res);
                     Poll::Ready(None)
-                }
             }
         } else {
             panic!("NextIf polled after completion")
@@ -380,7 +396,7 @@ where
 pin_project! {
     /// Future for the [`Peekable::next_if_eq`](self::Peekable::next_if_eq) method.
     #[must_use = "futures do nothing unless polled"]
-    pub struct NextIfEq<'a, St: Stream, T: ?Sized> {
+    pub struct NextIfEq<'a, St: AsyncIterator, T: ?Sized> {
         #[pin]
         inner: NextIf<'a, St, NextIfEqFn<'a, T, St::Item>>,
     }
@@ -388,7 +404,7 @@ pin_project! {
 
 impl<St, T> fmt::Debug for NextIfEq<'_, St, T>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
     T: ?Sized,
 {
@@ -401,7 +417,7 @@ where
 
 impl<St, T> FusedFuture for NextIfEq<'_, St, T>
 where
-    St: Stream,
+    St: AsyncIterator,
     T: ?Sized,
     St::Item: PartialEq<T>,
 {
@@ -412,7 +428,7 @@ where
 
 impl<St, T> Future for NextIfEq<'_, St, T>
 where
-    St: Stream,
+    St: AsyncIterator,
     T: ?Sized,
     St::Item: PartialEq<T>,
 {

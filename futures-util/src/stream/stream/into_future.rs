@@ -1,8 +1,7 @@
 use crate::stream::StreamExt;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 
 /// Future for the [`into_future`](super::StreamExt::into_future) method.
@@ -12,7 +11,7 @@ pub struct StreamFuture<St> {
     stream: Option<St>,
 }
 
-impl<St: Stream + Unpin> StreamFuture<St> {
+impl<St: AsyncIterator + Unpin> StreamFuture<St> {
     pub(super) fn new(stream: St) -> Self {
         Self { stream: Some(stream) }
     }
@@ -70,19 +69,23 @@ impl<St: Stream + Unpin> StreamFuture<St> {
     }
 }
 
-impl<St: Stream + Unpin> FusedFuture for StreamFuture<St> {
+impl<St: AsyncIterator + Unpin> FusedFuture for StreamFuture<St> {
     fn is_terminated(&self) -> bool {
         self.stream.is_none()
     }
 }
 
-impl<St: Stream + Unpin> Future for StreamFuture<St> {
+impl<St: AsyncIterator + Unpin> Future for StreamFuture<St> {
     type Output = (Option<St::Item>, St);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let item = {
+        let item = match {
             let s = self.stream.as_mut().expect("polling StreamFuture twice");
-            ready!(s.poll_next_unpin(cx))
+            s.poll_next_unpin(cx)
+        } {
+            PollNext::Item(item) => Some(item),
+            PollNext::Pending => return Poll::Pending,
+            PollNext::Done => None,
         };
         let stream = self.stream.take().unwrap();
         Poll::Ready((item, stream))

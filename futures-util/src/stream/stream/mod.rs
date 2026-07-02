@@ -1,7 +1,7 @@
 //! Streams
 //!
-//! This module contains a number of functions for working with `Stream`s,
-//! including the `StreamExt` trait which adds methods to `Stream` types.
+//! This module contains a number of functions for working with `AsyncIterator`s,
+//! including the `StreamExt` trait which adds methods to `AsyncIterator` types.
 
 use crate::future::{assert_future, Either};
 use crate::stream::assert_stream;
@@ -9,6 +9,7 @@ use crate::stream::assert_stream;
 use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use core::async_iter::{AsyncIterator, PollNext};
 use core::pin::Pin;
 #[cfg(feature = "sink")]
 use futures_core::stream::TryStream;
@@ -16,8 +17,8 @@ use futures_core::stream::TryStream;
 use futures_core::stream::{BoxStream, LocalBoxStream};
 use futures_core::{
     future::Future,
-    stream::{FusedStream, Stream},
-    task::{Context, Poll},
+    stream::FusedStream,
+    task::Context,
 };
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
@@ -63,11 +64,11 @@ pub use self::filter_map::FilterMap;
 mod flatten;
 
 delegate_all!(
-    /// Stream for the [`flatten`](StreamExt::flatten) method.
+    /// AsyncIterator for the [`flatten`](StreamExt::flatten) method.
     Flatten<St>(
         flatten::Flatten<St, St::Item>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (.)] + New[|x: St| flatten::Flatten::new(x)]
-    where St: Stream
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (.)] + New[|x: St| flatten::Flatten::new(x)]
+    where St: AsyncIterator
 );
 
 mod fold;
@@ -108,10 +109,10 @@ mod into_future;
 pub use self::into_future::StreamFuture;
 
 delegate_all!(
-    /// Stream for the [`inspect`](StreamExt::inspect) method.
+    /// AsyncIterator for the [`inspect`](StreamExt::inspect) method.
     Inspect<St, F>(
         map::Map<St, InspectFn<F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (.)] + New[|x: St, f: F| map::Map::new(x, inspect_fn(f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (.)] + New[|x: St, f: F| map::Map::new(x, inspect_fn(f))]
 );
 
 mod map;
@@ -119,10 +120,10 @@ mod map;
 pub use self::map::Map;
 
 delegate_all!(
-    /// Stream for the [`flat_map`](StreamExt::flat_map) method.
+    /// AsyncIterator for the [`flat_map`](StreamExt::flat_map) method.
     FlatMap<St, U, F>(
         flatten::Flatten<Map<St, F>, U>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| flatten::Flatten::new(Map::new(x, f))]
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, f: F| flatten::Flatten::new(Map::new(x, f))]
 );
 
 mod next;
@@ -209,11 +210,11 @@ pub use self::flatten_unordered::FlattenUnordered;
 #[cfg_attr(target_os = "none", cfg(target_has_atomic = "ptr"))]
 #[cfg(feature = "alloc")]
 delegate_all!(
-    /// Stream for the [`flat_map_unordered`](StreamExt::flat_map_unordered) method.
+    /// AsyncIterator for the [`flat_map_unordered`](StreamExt::flat_map_unordered) method.
     FlatMapUnordered<St, U, F>(
         FlattenUnordered<Map<St, F>>
-    ): Debug + Sink + Stream + FusedStream + AccessInner[St, (. .)] + New[|x: St, limit: Option<usize>, f: F| FlattenUnordered::new(Map::new(x, f), limit)]
-    where St: Stream, U: Stream, U: Unpin, F: FnMut(St::Item) -> U
+    ): Debug + Sink + AsyncIterator + FusedStream + AccessInner[St, (. .)] + New[|x: St, limit: Option<usize>, f: F| FlattenUnordered::new(Map::new(x, f), limit)]
+    where St: AsyncIterator, U: AsyncIterator, U: Unpin, F: FnMut(St::Item) -> U
 );
 
 #[cfg_attr(target_os = "none", cfg(target_has_atomic = "ptr"))]
@@ -242,15 +243,15 @@ mod catch_unwind;
 #[allow(unreachable_pub)] // https://github.com/rust-lang/rust/issues/57411
 pub use self::catch_unwind::CatchUnwind;
 
-impl<T: ?Sized> StreamExt for T where T: Stream {}
+impl<T: ?Sized> StreamExt for T where T: AsyncIterator {}
 
-/// An extension trait for `Stream`s that provides a variety of convenient
+/// An extension trait for `AsyncIterator`s that provides a variety of convenient
 /// combinator functions.
-pub trait StreamExt: Stream {
+pub trait StreamExt: AsyncIterator {
     /// Creates a future that resolves to the next item in the stream.
     ///
     /// Note that because `next` doesn't take ownership over the stream,
-    /// the [`Stream`] type must be [`Unpin`]. If you want to use `next` with a
+    /// the [`AsyncIterator`] type must be [`Unpin`]. If you want to use `next` with a
     /// [`!Unpin`](Unpin) stream, you'll first have to pin the stream. This can
     /// be done by boxing the stream using [`Box::pin`] or
     /// pinning it to the stack using the `pin_mut!` macro from the `pin_utils`
@@ -270,6 +271,7 @@ pub trait StreamExt: Stream {
     /// assert_eq!(stream.next().await, None);
     /// # });
     /// ```
+    #[deprecated(note = "`next` cannot drive async iterator progress after yielding an item")]
     fn next(&mut self) -> Next<'_, Self>
     where
         Self: Unpin,
@@ -283,7 +285,7 @@ pub trait StreamExt: Stream {
     /// The returned future can be used to compose streams and futures together
     /// by placing everything into the "world of futures".
     ///
-    /// Note that because `into_future` moves the stream, the [`Stream`] type
+    /// Note that because `into_future` moves the stream, the [`AsyncIterator`] type
     /// must be [`Unpin`]. If you want to use `into_future` with a
     /// [`!Unpin`](Unpin) stream, you'll first have to pin the stream. This can
     /// be done by boxing the stream using [`Box::pin`] or
@@ -317,7 +319,7 @@ pub trait StreamExt: Stream {
     ///
     /// The provided closure is executed over all elements of this stream as
     /// they are made available. It is executed inline with calls to
-    /// [`poll_next`](Stream::poll_next).
+    /// [`poll_next`](AsyncIterator::poll_next).
     ///
     /// Note that this function consumes the stream passed into it and returns a
     /// wrapped version of it, similar to the existing `map` methods in the
@@ -560,7 +562,7 @@ pub trait StreamExt: Stream {
     where
         FromA: Default + Extend<A>,
         FromB: Default + Extend<B>,
-        Self: Sized + Stream<Item = (A, B)>,
+        Self: Sized + AsyncIterator<Item = (A, B)>,
     {
         assert_future::<(FromA, FromB), _>(Unzip::new(self))
     }
@@ -600,7 +602,8 @@ pub trait StreamExt: Stream {
     fn concat(self) -> Concat<Self>
     where
         Self: Sized,
-        Self::Item: Extend<<<Self as Stream>::Item as IntoIterator>::Item> + IntoIterator + Default,
+        Self::Item:
+            Extend<<<Self as AsyncIterator>::Item as IntoIterator>::Item> + IntoIterator + Default,
     {
         assert_future::<Self::Item, _>(Concat::new(self))
     }
@@ -773,10 +776,10 @@ pub trait StreamExt: Stream {
     /// ```
     fn flatten(self) -> Flatten<Self>
     where
-        Self::Item: Stream,
+        Self::Item: AsyncIterator,
         Self: Sized,
     {
-        assert_stream::<<Self::Item as Stream>::Item, _>(Flatten::new(self))
+        assert_stream::<<Self::Item as AsyncIterator>::Item, _>(Flatten::new(self))
     }
 
     /// Flattens a stream of streams into just one continuous stream. Polls
@@ -824,15 +827,15 @@ pub trait StreamExt: Stream {
     #[cfg(feature = "alloc")]
     fn flatten_unordered(self, limit: impl Into<Option<usize>>) -> FlattenUnordered<Self>
     where
-        Self::Item: Stream + Unpin,
+        Self::Item: AsyncIterator + Unpin,
         Self: Sized,
     {
-        assert_stream::<<Self::Item as Stream>::Item, _>(FlattenUnordered::new(self, limit.into()))
+        assert_stream::<<Self::Item as AsyncIterator>::Item, _>(FlattenUnordered::new(self, limit.into()))
     }
 
-    /// Maps a stream like [`StreamExt::map`] but flattens nested `Stream`s.
+    /// Maps a stream like [`StreamExt::map`] but flattens nested `AsyncIterator`s.
     ///
-    /// [`StreamExt::map`] is very useful, but if it produces a `Stream` instead,
+    /// [`StreamExt::map`] is very useful, but if it produces a `AsyncIterator` instead,
     /// you would have to chain combinators like `.map(f).flatten()` while this
     /// combinator provides ability to write `.flat_map(f)` instead of chaining.
     ///
@@ -858,17 +861,17 @@ pub trait StreamExt: Stream {
     fn flat_map<U, F>(self, f: F) -> FlatMap<Self, U, F>
     where
         F: FnMut(Self::Item) -> U,
-        U: Stream,
+        U: AsyncIterator,
         Self: Sized,
     {
         assert_stream::<U::Item, _>(FlatMap::new(self, f))
     }
 
-    /// Maps a stream like [`StreamExt::map`] but flattens nested `Stream`s
+    /// Maps a stream like [`StreamExt::map`] but flattens nested `AsyncIterator`s
     /// and polls them concurrently, yielding items in any order, as they made
     /// available.
     ///
-    /// [`StreamExt::map`] is very useful, but if it produces `Stream`s
+    /// [`StreamExt::map`] is very useful, but if it produces `AsyncIterator`s
     /// instead, and you need to poll all of them concurrently, you would
     /// have to use something like `for_each_concurrent` and merge values
     /// by hand. This combinator provides ability to collect all values
@@ -910,7 +913,7 @@ pub trait StreamExt: Stream {
         f: F,
     ) -> FlatMapUnordered<Self, U, F>
     where
-        U: Stream + Unpin,
+        U: AsyncIterator + Unpin,
         F: FnMut(Self::Item) -> U,
         Self: Sized,
     {
@@ -1026,9 +1029,9 @@ pub trait StreamExt: Stream {
     ///
     /// ```
     /// # futures::executor::block_on(async {
+    /// use futures::task::Poll;
     /// use futures::future;
     /// use futures::stream::{self, StreamExt};
-    /// use futures::task::Poll;
     ///
     /// let stream = stream::iter(1..=10);
     ///
@@ -1203,34 +1206,35 @@ pub trait StreamExt: Stream {
         assert_stream::<Self::Item, _>(Skip::new(self, n))
     }
 
-    /// Fuse a stream such that [`poll_next`](Stream::poll_next) will never
+    /// Fuse a stream such that [`poll_next`](AsyncIterator::poll_next) will never
     /// again be called once it has finished. This method can be used to turn
-    /// any `Stream` into a `FusedStream`.
+    /// any `AsyncIterator` into a `FusedStream`.
     ///
     /// Normally, once a stream has returned [`None`] from
-    /// [`poll_next`](Stream::poll_next) any further calls could exhibit bad
+    /// [`poll_next`](AsyncIterator::poll_next) any further calls could exhibit bad
     /// behavior such as block forever, panic, never return, etc. If it is known
-    /// that [`poll_next`](Stream::poll_next) may be called after stream
+    /// that [`poll_next`](AsyncIterator::poll_next) may be called after stream
     /// has already finished, then this method can be used to ensure that it has
     /// defined semantics.
     ///
-    /// The [`poll_next`](Stream::poll_next) method of a `fuse`d stream
+    /// The [`poll_next`](AsyncIterator::poll_next) method of a `fuse`d stream
     /// is guaranteed to return [`None`] after the underlying stream has
     /// finished.
     ///
     /// # Examples
     ///
     /// ```
+    /// #![feature(async_iterator)]
     /// use futures::executor::block_on_stream;
     /// use futures::stream::{self, StreamExt};
-    /// use futures::task::Poll;
+    /// use core::async_iter::PollNext;
     ///
     /// let mut x = 0;
     /// let stream = stream::poll_fn(|_| {
     ///     x += 1;
     ///     match x {
-    ///         0..=2 => Poll::Ready(Some(x)),
-    ///         3 => Poll::Ready(None),
+    ///         0..=2 => PollNext::Item(x),
+    ///         3 => PollNext::Done,
     ///         _ => panic!("should not happen")
     ///     }
     /// }).fuse();
@@ -1291,9 +1295,9 @@ pub trait StreamExt: Stream {
     /// Note that this method requires the `UnwindSafe` bound from the standard
     /// library. This isn't always applied automatically, and the standard
     /// library provides an `AssertUnwindSafe` wrapper type to apply it
-    /// after-the fact. To assist using this method, the [`Stream`] trait is
+    /// after-the fact. To assist using this method, the [`AsyncIterator`] trait is
     /// also implemented for `AssertUnwindSafe<St>` where `St` implements
-    /// [`Stream`].
+    /// [`AsyncIterator`].
     ///
     /// This method is only available when the `std` feature of this
     /// library is activated, and it is activated by default.
@@ -1444,7 +1448,7 @@ pub trait StreamExt: Stream {
     ///
     fn zip<St>(self, other: St) -> Zip<Self, St>
     where
-        St: Stream,
+        St: AsyncIterator,
         Self: Sized,
     {
         assert_stream::<(Self::Item, St::Item), _>(Zip::new(self, other))
@@ -1475,7 +1479,7 @@ pub trait StreamExt: Stream {
     /// ```
     fn chain<St>(self, other: St) -> Chain<Self, St>
     where
-        St: Stream<Item = Self::Item>,
+        St: AsyncIterator<Item = Self::Item>,
         Self: Sized,
     {
         assert_stream::<Self::Item, _>(Chain::new(self, other))
@@ -1559,14 +1563,14 @@ pub trait StreamExt: Stream {
     where
         S: Sink<Self::Ok, Error = Self::Error>,
         Self: TryStream + Sized,
-        // Self: TryStream + Sized + Stream<Item = Result<<Self as TryStream>::Ok, <Self as TryStream>::Error>>,
+        // Self: TryStream + Sized + AsyncIterator<Item = Result<<Self as TryStream>::Ok, <Self as TryStream>::Error>>,
     {
-        // TODO: type mismatch resolving `<Self as futures_core::Stream>::Item == std::result::Result<<Self as futures_core::TryStream>::Ok, <Self as futures_core::TryStream>::Error>`
+        // TODO: type mismatch resolving `<Self as futures_core::AsyncIterator>::Item == std::result::Result<<Self as futures_core::TryStream>::Ok, <Self as futures_core::TryStream>::Error>`
         // assert_future::<Result<(), Self::Error>, _>(Forward::new(self, sink))
         Forward::new(self, sink)
     }
 
-    /// Splits this `Stream + Sink` object into separate `Sink` and `Stream`
+    /// Splits this `AsyncIterator + Sink` object into separate `Sink` and `AsyncIterator`
     /// objects.
     ///
     /// This can be useful when you want to split ownership between tasks, or
@@ -1610,7 +1614,7 @@ pub trait StreamExt: Stream {
     /// statements that evaluate to different streams in different branches.
     fn left_stream<B>(self) -> Either<Self, B>
     where
-        B: Stream<Item = Self::Item>,
+        B: AsyncIterator<Item = Self::Item>,
         Self: Sized,
     {
         assert_stream::<Self::Item, _>(Either::Left(self))
@@ -1623,15 +1627,15 @@ pub trait StreamExt: Stream {
     /// statements that evaluate to different streams in different branches.
     fn right_stream<B>(self) -> Either<B, Self>
     where
-        B: Stream<Item = Self::Item>,
+        B: AsyncIterator<Item = Self::Item>,
         Self: Sized,
     {
         assert_stream::<Self::Item, _>(Either::Right(self))
     }
 
-    /// A convenience method for calling [`Stream::poll_next`] on [`Unpin`]
+    /// A convenience method for calling [`AsyncIterator::poll_next`] on [`Unpin`]
     /// stream types.
-    fn poll_next_unpin(&mut self, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>
+    fn poll_next_unpin(&mut self, cx: &mut Context<'_>) -> PollNext<Self::Item>
     where
         Self: Unpin,
     {
@@ -1642,13 +1646,13 @@ pub trait StreamExt: Stream {
     /// ready.
     ///
     /// This is similar to the [`next`][StreamExt::next] method, but it won't
-    /// resolve to [`None`] if used on an empty [`Stream`]. Instead, the
+    /// resolve to [`None`] if used on an empty [`AsyncIterator`]. Instead, the
     /// returned future type will return `true` from
-    /// [`FusedFuture::is_terminated`][] when the [`Stream`] is empty, allowing
+    /// [`FusedFuture::is_terminated`][] when the [`AsyncIterator`] is empty, allowing
     /// [`select_next_some`][StreamExt::select_next_some] to be easily used with
     /// the [`select!`] macro.
     ///
-    /// If the future is polled after this [`Stream`] is empty it will panic.
+    /// If the future is polled after this [`AsyncIterator`] is empty it will panic.
     /// Using the future with a [`FusedFuture`][]-aware primitive like the
     /// [`select!`] macro will prevent this.
     ///

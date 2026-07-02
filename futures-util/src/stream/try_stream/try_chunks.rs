@@ -3,21 +3,22 @@ use crate::stream::{Fuse, IntoStream, StreamExt};
 use alloc::vec::Vec;
 use core::pin::Pin;
 use core::{fmt, mem};
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`try_chunks`](super::TryStreamExt::try_chunks) method.
+    /// AsyncIterator for the [`try_chunks`](super::TryStreamExt::try_chunks) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct TryChunks<St: TryStream> {
         #[pin]
         stream: Fuse<IntoStream<St>>,
         items: Vec<St::Ok>,
+        error: Option<St::Error>,
         cap: usize, // https://github.com/rust-lang/futures-rs/issues/1475
     }
 }
@@ -29,6 +30,7 @@ impl<St: TryStream> TryChunks<St> {
         Self {
             stream: IntoStream::new(stream).fuse(),
             items: Vec::with_capacity(capacity),
+            error: None,
             cap: capacity,
         }
     }
@@ -43,40 +45,63 @@ impl<St: TryStream> TryChunks<St> {
 
 type TryChunksStreamError<St> = TryChunksError<<St as TryStream>::Ok, <St as TryStream>::Error>;
 
-impl<St: TryStream> Stream for TryChunks<St> {
+impl<St: TryStream> AsyncIterator for TryChunks<St> {
     type Item = Result<Vec<St::Ok>, TryChunksStreamError<St>>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
         let mut this = self.as_mut().project();
+        if let Some(e) = this.error.take() {
+            return PollNext::Item(Err(TryChunksError(self.take(), e)));
+        }
         loop {
-            match ready!(this.stream.as_mut().try_poll_next(cx)) {
+            match this.stream.as_mut().try_poll_next(cx) {
                 // Push the item into the buffer and check whether it is full.
                 // If so, replace our buffer with a new and empty one and return
                 // the full one.
-                Some(item) => match item {
+                PollNext::Item(item) => match item {
                     Ok(item) => {
                         this.items.push(item);
                         if this.items.len() >= *this.cap {
-                            return Poll::Ready(Some(Ok(self.take())));
+                            return PollNext::Item(Ok(self.take()));
                         }
                     }
                     Err(e) => {
-                        return Poll::Ready(Some(Err(TryChunksError(self.take(), e))));
+                        return PollNext::Item(Err(TryChunksError(self.take(), e)));
                     }
                 },
+                PollNext::Pending => return PollNext::Pending,
 
                 // Since the underlying stream ran out of values, return what we
                 // have buffered, if we have anything.
-                None => {
-                    let last = if this.items.is_empty() {
-                        None
+                PollNext::Done => {
+                    return if this.items.is_empty() {
+                        PollNext::Done
                     } else {
                         let full_buf = mem::take(this.items);
-                        Some(full_buf)
+                        PollNext::Item(Ok(full_buf))
                     };
-
-                    return Poll::Ready(last.map(Ok));
                 }
+            }
+        }
+    }
+
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        loop {
+            let mut this = self.as_mut().project();
+            if this.error.is_some() || this.items.len() >= *this.cap {
+                return this.stream.as_mut().poll_progress(cx);
+            }
+            if this.stream.is_done() {
+                return Poll::Ready(());
+            }
+            match this.stream.as_mut().try_poll_next(cx) {
+                PollNext::Item(Ok(item)) => this.items.push(item),
+                PollNext::Item(Err(e)) => {
+                    *this.error = Some(e);
+                    return Poll::Ready(());
+                }
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(()),
             }
         }
     }

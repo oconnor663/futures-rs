@@ -1,4 +1,7 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
 use futures::channel::mpsc;
+use core::async_iter::PollNext;
 use futures::executor::block_on;
 use futures::future::poll_fn;
 use futures::sink::SinkExt;
@@ -32,7 +35,11 @@ async fn send_sequence(n: u32, mut sender: mpsc::Sender<u32>) {
 fn drop_sender() {
     let (tx, mut rx) = mpsc::channel::<u32>(1);
     drop(tx);
-    let f = poll_fn(|cx| rx.poll_next_unpin(cx));
+    let f = poll_fn(|cx| match rx.poll_next_unpin(cx) {
+        PollNext::Item(item) => std::task::Poll::Ready(Some(item)),
+        PollNext::Pending => std::task::Poll::Pending,
+        PollNext::Done => std::task::Poll::Ready(None),
+    });
     assert_eq!(block_on(f), None)
 }
 

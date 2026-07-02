@@ -1,5 +1,6 @@
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::future::{FusedFuture, Future};
-use futures_core::stream::{FusedStream, Stream};
+use futures_core::stream::FusedStream;
 use futures_io::{
     self as io, AsyncBufRead, AsyncRead, AsyncSeek, AsyncWrite, IoSlice, IoSliceMut, SeekFrom,
 };
@@ -88,11 +89,26 @@ impl<Fut: FusedFuture> FusedFuture for InterleavePending<Fut> {
     }
 }
 
-impl<St: Stream> Stream for InterleavePending<St> {
+impl<St: AsyncIterator> AsyncIterator for InterleavePending<St> {
     type Item = St::Item;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.poll_with(cx, St::poll_next)
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        let this = self.project();
+        if *this.pended {
+            let next = this.inner.poll_next(cx);
+            if !next.is_pending() {
+                *this.pended = false;
+            }
+            next
+        } else {
+            cx.waker().wake_by_ref();
+            *this.pended = true;
+            PollNext::Pending
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_with(cx, AsyncIterator::poll_progress)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

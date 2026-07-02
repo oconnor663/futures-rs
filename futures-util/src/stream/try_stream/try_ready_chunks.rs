@@ -1,21 +1,26 @@
 use crate::stream::{Fuse, IntoStream, StreamExt};
 
 use alloc::vec::Vec;
-use core::fmt;
 use core::pin::Pin;
-use futures_core::stream::{FusedStream, Stream, TryStream};
+use core::{fmt, mem};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
 use pin_project_lite::pin_project;
 
 pin_project! {
-    /// Stream for the [`try_ready_chunks`](super::TryStreamExt::try_ready_chunks) method.
+    /// AsyncIterator for the [`try_ready_chunks`](super::TryStreamExt::try_ready_chunks) method.
     #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
     pub struct TryReadyChunks<St: TryStream> {
         #[pin]
         stream: Fuse<IntoStream<St>>,
+        items: Vec<St::Ok>,
+        error: Option<St::Error>,
+        stream_pending: bool,
+        poll_next_pending: bool,
         cap: usize, // https://github.com/rust-lang/futures-rs/issues/1475
     }
 }
@@ -24,7 +29,19 @@ impl<St: TryStream> TryReadyChunks<St> {
     pub(super) fn new(stream: St, capacity: usize) -> Self {
         assert!(capacity > 0);
 
-        Self { stream: IntoStream::new(stream).fuse(), cap: capacity }
+        Self {
+            stream: IntoStream::new(stream).fuse(),
+            items: Vec::with_capacity(capacity),
+            error: None,
+            stream_pending: false,
+            poll_next_pending: false,
+            cap: capacity,
+        }
+    }
+
+    fn take(self: Pin<&mut Self>) -> Vec<St::Ok> {
+        let cap = self.cap;
+        mem::replace(self.project().items, Vec::with_capacity(cap))
     }
 
     delegate_access_inner!(stream, St, (. .));
@@ -33,63 +50,119 @@ impl<St: TryStream> TryReadyChunks<St> {
 type TryReadyChunksStreamError<St> =
     TryReadyChunksError<<St as TryStream>::Ok, <St as TryStream>::Error>;
 
-impl<St: TryStream> Stream for TryReadyChunks<St> {
+impl<St: TryStream> AsyncIterator for TryReadyChunks<St> {
     type Item = Result<Vec<St::Ok>, TryReadyChunksStreamError<St>>;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let mut this = self.as_mut().project();
-
-        let mut items: Vec<St::Ok> = Vec::new();
-
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<Self::Item> {
+        let error = {
+            let this = self.as_mut().project();
+            let error = this.error.take();
+            if error.is_some() {
+                *this.poll_next_pending = false;
+            }
+            error
+        };
+        if let Some(e) = error {
+            return PollNext::Item(Err(TryReadyChunksError(self.take(), e)));
+        }
         loop {
+            let mut this = self.as_mut().project();
+            if this.items.len() >= *this.cap {
+                *this.poll_next_pending = false;
+                return PollNext::Item(Ok(self.take()));
+            }
+
             match this.stream.as_mut().poll_next(cx) {
                 // Flush all the collected data if the underlying stream doesn't
                 // contain more ready values
-                Poll::Pending => {
-                    return if items.is_empty() {
-                        Poll::Pending
+                PollNext::Pending => {
+                    *this.stream_pending = true;
+                    return if this.items.is_empty() {
+                        *this.poll_next_pending = true;
+                        PollNext::Pending
                     } else {
-                        Poll::Ready(Some(Ok(items)))
+                        *this.poll_next_pending = false;
+                        PollNext::Item(Ok(self.take()))
                     }
                 }
 
                 // Push the ready item into the buffer and check whether it is full.
                 // If so, return the buffer.
-                Poll::Ready(Some(Ok(item))) => {
-                    if items.is_empty() {
-                        items.reserve_exact(*this.cap);
-                    }
-                    items.push(item);
-                    if items.len() >= *this.cap {
-                        return Poll::Ready(Some(Ok(items)));
+                PollNext::Item(Ok(item)) => {
+                    *this.stream_pending = false;
+                    this.items.push(item);
+                    if this.items.len() >= *this.cap {
+                        *this.poll_next_pending = false;
+                        return PollNext::Item(Ok(self.take()));
                     }
                 }
 
                 // Return the already collected items and the error.
-                Poll::Ready(Some(Err(e))) => {
-                    return Poll::Ready(Some(Err(TryReadyChunksError(items, e))));
+                PollNext::Item(Err(e)) => {
+                    *this.stream_pending = false;
+                    *this.poll_next_pending = false;
+                    return PollNext::Item(Err(TryReadyChunksError(self.take(), e)));
                 }
 
                 // Since the underlying stream ran out of values, return what we
                 // have buffered, if we have anything.
-                Poll::Ready(None) => {
-                    let last = if items.is_empty() { None } else { Some(Ok(items)) };
-                    return Poll::Ready(last);
+                PollNext::Done => {
+                    *this.stream_pending = false;
+                    *this.poll_next_pending = false;
+                    return if this.items.is_empty() {
+                        PollNext::Done
+                    } else {
+                        PollNext::Item(Ok(self.take()))
+                    };
                 }
             }
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        assert!(!*this.poll_next_pending);
+
+        if *this.stream_pending {
+            match this.stream.as_mut().poll_next(cx) {
+                PollNext::Item(Ok(item)) => {
+                    *this.stream_pending = false;
+                    this.items.push(item);
+                    Poll::Ready(())
+                }
+                PollNext::Item(Err(e)) => {
+                    *this.stream_pending = false;
+                    *this.error = Some(e);
+                    Poll::Ready(())
+                }
+                PollNext::Pending => Poll::Pending,
+                PollNext::Done => {
+                    *this.stream_pending = false;
+                    Poll::Ready(())
+                }
+            }
+        } else if this.error.is_some() || !this.items.is_empty() || this.stream.is_done() {
+            Poll::Ready(())
+        } else {
+            this.stream.poll_progress(cx)
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
+        let chunk_len = usize::from(!self.items.is_empty() || self.error.is_some());
         let (lower, upper) = self.stream.size_hint();
-        let lower = lower / self.cap;
+        let lower = (lower / self.cap).saturating_add(chunk_len);
+        let upper = match upper {
+            Some(x) => x.checked_add(chunk_len),
+            None => None,
+        };
         (lower, upper)
     }
 }
 
 impl<St: TryStream + FusedStream> FusedStream for TryReadyChunks<St> {
     fn is_terminated(&self) -> bool {
-        self.stream.is_terminated()
+        self.stream.is_terminated() && self.items.is_empty() && self.error.is_none()
     }
 }
 

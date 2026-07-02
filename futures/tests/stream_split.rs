@@ -1,6 +1,8 @@
+#![feature(async_iterator)]
+use core::async_iter::{AsyncIterator, PollNext};
 use futures::executor::block_on;
 use futures::sink::{Sink, SinkExt};
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, StreamExt};
 use futures::task::{Context, Poll};
 use pin_project::pin_project;
 use std::pin::Pin;
@@ -15,11 +17,15 @@ fn test_split() {
         sink: U,
     }
 
-    impl<T: Stream, U> Stream for Join<T, U> {
+    impl<T: AsyncIterator, U> AsyncIterator for Join<T, U> {
         type Item = T::Item;
 
-        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T::Item>> {
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<T::Item> {
             self.project().stream.poll_next(cx)
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.project().stream.poll_progress(cx)
         }
     }
 

@@ -1,3 +1,4 @@
+#![allow(deprecated)]
 use futures::channel::mpsc;
 use futures::executor::{block_on, ThreadPool};
 use futures::future::{ready, FutureExt};

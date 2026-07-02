@@ -1,3 +1,4 @@
+#![feature(async_iterator)]
 fn assert_is_object_safe<T>() {}
 
 #[test]
@@ -13,9 +14,10 @@ fn future() {
 #[test]
 fn stream() {
     // `StreamExt` and `TryStreamExt` are not object safe.
-    use futures::stream::{FusedStream, Stream, TryStream};
+    use core::async_iter::AsyncIterator;
+    use futures::stream::{FusedStream, TryStream};
 
-    assert_is_object_safe::<&dyn Stream<Item = ()>>();
+    assert_is_object_safe::<&dyn AsyncIterator<Item = ()>>();
     assert_is_object_safe::<&dyn FusedStream<Item = ()>>();
     assert_is_object_safe::<&dyn TryStream<Ok = (), Error = (), Item = Result<(), ()>>>();
 }

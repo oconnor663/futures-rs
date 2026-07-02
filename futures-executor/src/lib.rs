@@ -37,6 +37,7 @@
 //! [`spawn_local_obj`]: https://docs.rs/futures/0.3/futures/task/trait.LocalSpawn.html#tymethod.spawn_local_obj
 
 #![no_std]
+#![feature(async_iterator)]
 #![doc(test(
     no_crate_inject,
     attr(

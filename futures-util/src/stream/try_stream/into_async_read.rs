@@ -1,5 +1,5 @@
 use core::pin::Pin;
-use futures_core::ready;
+use core::async_iter::PollNext;
 use futures_core::stream::TryStream;
 use futures_core::task::{Context, Poll};
 use futures_io::{AsyncBufRead, AsyncRead, AsyncWrite};
@@ -67,17 +67,18 @@ where
 
                     return Poll::Ready(Ok(len));
                 }
-                ReadState::PendingChunk => match ready!(this.stream.as_mut().try_poll_next(cx)) {
-                    Some(Ok(chunk)) => {
+                ReadState::PendingChunk => match this.stream.as_mut().try_poll_next(cx) {
+                    PollNext::Item(Ok(chunk)) => {
                         if !chunk.as_ref().is_empty() {
                             *this.state = ReadState::Ready { chunk, chunk_start: 0 };
                         }
                     }
-                    Some(Err(err)) => {
+                    PollNext::Item(Err(err)) => {
                         *this.state = ReadState::Eof;
                         return Poll::Ready(Err(err));
                     }
-                    None => {
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => {
                         *this.state = ReadState::Eof;
                         return Poll::Ready(Ok(0));
                     }
@@ -120,17 +121,18 @@ where
         let mut this = self.project();
 
         while let ReadState::PendingChunk = this.state {
-            match ready!(this.stream.as_mut().try_poll_next(cx)) {
-                Some(Ok(chunk)) => {
+            match this.stream.as_mut().try_poll_next(cx) {
+                PollNext::Item(Ok(chunk)) => {
                     if !chunk.as_ref().is_empty() {
                         *this.state = ReadState::Ready { chunk, chunk_start: 0 };
                     }
                 }
-                Some(Err(err)) => {
+                PollNext::Item(Err(err)) => {
                     *this.state = ReadState::Eof;
                     return Poll::Ready(Err(err));
                 }
-                None => {
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => {
                     *this.state = ReadState::Eof;
                     return Poll::Ready(Ok(&[]));
                 }

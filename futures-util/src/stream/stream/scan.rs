@@ -1,8 +1,8 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
-use futures_core::stream::{FusedStream, Stream};
+use core::async_iter::{AsyncIterator, PollNext};
+use futures_core::stream::FusedStream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
 use futures_sink::Sink;
@@ -14,9 +14,9 @@ struct StateFn<S, F> {
 }
 
 pin_project! {
-    /// Stream for the [`scan`](super::StreamExt::scan) method.
+    /// AsyncIterator for the [`scan`](super::StreamExt::scan) method.
     #[must_use = "streams do nothing unless polled"]
-    pub struct Scan<St: Stream, S, Fut, F> {
+    pub struct Scan<St: AsyncIterator, S, Fut, F> {
         #[pin]
         stream: St,
         state_f: Option<StateFn<S, F>>,
@@ -27,7 +27,7 @@ pin_project! {
 
 impl<St, S, Fut, F> fmt::Debug for Scan<St, S, Fut, F>
 where
-    St: Stream + fmt::Debug,
+    St: AsyncIterator + fmt::Debug,
     St::Item: fmt::Debug,
     S: fmt::Debug,
     Fut: fmt::Debug,
@@ -42,7 +42,7 @@ where
     }
 }
 
-impl<St: Stream, S, Fut, F> Scan<St, S, Fut, F> {
+impl<St: AsyncIterator, S, Fut, F> Scan<St, S, Fut, F> {
     /// Checks if internal state is `None`.
     fn is_done_taking(&self) -> bool {
         self.state_f.is_none()
@@ -51,7 +51,7 @@ impl<St: Stream, S, Fut, F> Scan<St, S, Fut, F> {
 
 impl<B, St, S, Fut, F> Scan<St, S, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&mut S, St::Item) -> Fut,
     Fut: Future<Output = Option<B>>,
 {
@@ -62,38 +62,60 @@ where
     delegate_access_inner!(stream, St, ());
 }
 
-impl<B, St, S, Fut, F> Stream for Scan<St, S, Fut, F>
+impl<B, St, S, Fut, F> AsyncIterator for Scan<St, S, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(&mut S, St::Item) -> Fut,
     Fut: Future<Output = Option<B>>,
 {
     type Item = B;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<B>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<B> {
         if self.is_done_taking() {
-            return Poll::Ready(None);
+            return PollNext::Done;
         }
 
         let mut this = self.project();
 
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
-                let item = ready!(fut.poll(cx));
+                let item = match fut.poll(cx) {
+                    Poll::Ready(item) => item,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        break PollNext::Pending;
+                    }
+                };
                 this.future.set(None);
 
-                if item.is_none() {
-                    *this.state_f = None;
+                match item {
+                    Some(item) => break PollNext::Item(item),
+                    None => {
+                        *this.state_f = None;
+                        break PollNext::Done;
+                    }
                 }
-
-                break item;
-            } else if let Some(item) = ready!(this.stream.as_mut().poll_next(cx)) {
-                let state_f = this.state_f.as_mut().unwrap();
-                this.future.set(Some((state_f.f)(&mut state_f.state, item)))
             } else {
-                break None;
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => {
+                        let state_f = this.state_f.as_mut().unwrap();
+                        this.future.set(Some((state_f.f)(&mut state_f.state, item)))
+                    }
+                    PollNext::Pending => break PollNext::Pending,
+                    PollNext::Done => break PollNext::Done,
+                }
             }
-        })
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.future.is_none());
+        if this.state_f.is_none() {
+            Poll::Ready(())
+        } else {
+            this.stream.poll_progress(cx)
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -120,7 +142,7 @@ where
 #[cfg(feature = "sink")]
 impl<St, S, Fut, F, Item> Sink<Item> for Scan<St, S, Fut, F>
 where
-    St: Stream + Sink<Item>,
+    St: AsyncIterator + Sink<Item>,
 {
     type Error = St::Error;
 

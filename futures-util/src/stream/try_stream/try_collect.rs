@@ -1,7 +1,7 @@
 use core::mem;
+use core::async_iter::PollNext;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
 use futures_core::stream::{FusedStream, TryStream};
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
@@ -42,11 +42,13 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
-        Poll::Ready(Ok(loop {
-            match ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                Some(x) => this.items.extend(Some(x)),
-                None => break mem::take(this.items),
+        loop {
+            match this.stream.as_mut().try_poll_next(cx) {
+                PollNext::Item(Ok(x)) => this.items.extend(Some(x)),
+                PollNext::Item(Err(e)) => return Poll::Ready(Err(e)),
+                PollNext::Pending => return Poll::Pending,
+                PollNext::Done => return Poll::Ready(Ok(mem::take(this.items))),
             }
-        }))
+        }
     }
 }

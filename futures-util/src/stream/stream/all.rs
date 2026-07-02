@@ -1,8 +1,7 @@
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::{FusedFuture, Future};
-use futures_core::ready;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
@@ -35,7 +34,7 @@ where
 
 impl<St, Fut, F> All<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -46,7 +45,7 @@ where
 
 impl<St, Fut, F> FusedFuture for All<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -57,7 +56,7 @@ where
 
 impl<St, Fut, F> Future for All<St, Fut, F>
 where
-    St: Stream,
+    St: AsyncIterator,
     F: FnMut(St::Item) -> Fut,
     Fut: Future<Output = bool>,
 {
@@ -65,29 +64,36 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<bool> {
         let mut this = self.project();
-        Poll::Ready(loop {
+        loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
                 // we're currently processing a future to produce a new value
-                let res = ready!(fut.poll(cx));
+                let res = match fut.poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        let _ = this.stream.as_mut().poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                };
                 this.future.set(None);
                 if !res {
                     *this.done = true;
-                    break false;
+                    return Poll::Ready(false);
                 } // early exit
             } else if !*this.done {
                 // we're waiting on a new item from the stream
-                match ready!(this.stream.as_mut().poll_next(cx)) {
-                    Some(item) => {
+                match this.stream.as_mut().poll_next(cx) {
+                    PollNext::Item(item) => {
                         this.future.set(Some((this.f)(item)));
                     }
-                    None => {
+                    PollNext::Pending => return Poll::Pending,
+                    PollNext::Done => {
                         *this.done = true;
-                        break true;
+                        return Poll::Ready(true);
                     }
                 }
             } else {
                 panic!("All polled after completion")
             }
-        })
+        }
     }
 }

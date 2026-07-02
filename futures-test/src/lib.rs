@@ -1,5 +1,6 @@
 //! Utilities to make testing [`Future`s](futures_core::future::Future) easier
 
+#![feature(async_iterator)]
 #![doc(test(
     no_crate_inject,
     attr(
@@ -19,6 +20,7 @@ compile_error!(
 #[doc(hidden)]
 #[cfg(feature = "std")]
 pub mod __private {
+    pub use core::async_iter;
     pub use futures_core::{future, stream, task};
     pub use futures_executor::block_on;
     pub use std::{

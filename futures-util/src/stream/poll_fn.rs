@@ -3,10 +3,10 @@
 use super::assert_stream;
 use core::fmt;
 use core::pin::Pin;
-use futures_core::stream::Stream;
+use core::async_iter::{AsyncIterator, PollNext};
 use futures_core::task::{Context, Poll};
 
-/// Stream for the [`poll_fn`] function.
+/// AsyncIterator for the [`poll_fn`] function.
 #[must_use = "streams do nothing unless polled"]
 pub struct PollFn<F> {
     f: F,
@@ -20,38 +20,43 @@ impl<F> fmt::Debug for PollFn<F> {
     }
 }
 
-/// Creates a new stream wrapping a function returning `Poll<Option<T>>`.
+/// Creates a new stream wrapping a function returning `PollNext<T>`.
 ///
 /// Polling the returned stream calls the wrapped function.
 ///
 /// # Examples
 ///
 /// ```
+/// #![feature(async_iterator)]
 /// use futures::stream::poll_fn;
-/// use futures::task::Poll;
+/// use core::async_iter::PollNext;
 ///
 /// let mut counter = 1usize;
 ///
-/// let read_stream = poll_fn(move |_| -> Poll<Option<String>> {
-///     if counter == 0 { return Poll::Ready(None); }
+/// let read_stream = poll_fn(move |_| -> PollNext<String> {
+///     if counter == 0 { return PollNext::Done; }
 ///     counter -= 1;
-///     Poll::Ready(Some("Hello, World!".to_owned()))
+///     PollNext::Item("Hello, World!".to_owned())
 /// });
 /// ```
 pub fn poll_fn<T, F>(f: F) -> PollFn<F>
 where
-    F: FnMut(&mut Context<'_>) -> Poll<Option<T>>,
+    F: FnMut(&mut Context<'_>) -> PollNext<T>,
 {
     assert_stream::<T, _>(PollFn { f })
 }
 
-impl<T, F> Stream for PollFn<F>
+impl<T, F> AsyncIterator for PollFn<F>
 where
-    F: FnMut(&mut Context<'_>) -> Poll<Option<T>>,
+    F: FnMut(&mut Context<'_>) -> PollNext<T>,
 {
     type Item = T;
 
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> PollNext<T> {
         (&mut self.f)(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 }

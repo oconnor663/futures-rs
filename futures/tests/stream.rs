@@ -1,3 +1,6 @@
+#![feature(async_iterator)]
+#![allow(deprecated)]
+use core::async_iter::{AsyncIterator, PollNext as AsyncPollNext};
 use std::cell::Cell;
 use std::iter;
 use std::pin::Pin;
@@ -10,10 +13,9 @@ use futures::executor::block_on;
 use futures::future::{self, Future};
 use futures::lock::Mutex;
 use futures::sink::SinkExt;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::task::Poll;
-use futures::{ready, FutureExt};
-use futures_core::Stream;
+use futures::FutureExt;
 use futures_executor::ThreadPool;
 use futures_test::task::noop_context;
 
@@ -76,10 +78,10 @@ fn flatten_unordered() {
         wake_immediately: bool,
     }
 
-    impl Stream for DataStream {
+    impl AsyncIterator for DataStream {
         type Item = u8;
 
-        fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
             if !self.polled {
                 if !self.wake_immediately {
                     let waker = ctx.waker().clone();
@@ -93,11 +95,18 @@ fn flatten_unordered() {
                     ctx.waker().wake_by_ref();
                 }
                 self.polled = true;
-                Poll::Pending
+                AsyncPollNext::Pending
             } else {
                 self.polled = false;
-                Poll::Ready(self.data.pop())
+                match self.data.pop() {
+                    Some(item) => AsyncPollNext::Item(item),
+                    None => AsyncPollNext::Done,
+                }
             }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
         }
     }
 
@@ -107,10 +116,10 @@ fn flatten_unordered() {
         wake_immediately: bool,
     }
 
-    impl Stream for Interchanger {
+    impl AsyncIterator for Interchanger {
         type Item = DataStream;
 
-        fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, ctx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
             if !self.polled {
                 self.polled = true;
                 if !self.wake_immediately {
@@ -123,17 +132,21 @@ fn flatten_unordered() {
                 } else {
                     ctx.waker().wake_by_ref();
                 }
-                Poll::Pending
+                AsyncPollNext::Pending
             } else {
                 let data: Vec<_> = (0..6).rev().map(|v| v + self.base * 6).collect();
                 self.base += 1;
                 self.polled = false;
-                Poll::Ready(Some(DataStream {
+                AsyncPollNext::Item(DataStream {
                     polled: false,
                     data,
                     wake_immediately: self.wake_immediately && self.base % 2 == 0,
-                }))
+                })
             }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
         }
     }
 
@@ -265,13 +278,19 @@ fn flatten_unordered() {
             let stream = stream.clone();
             move || {
                 let mut st = poll_fn(|cx| {
-                    let mut lock = ready!(stream.lock().poll_unpin(cx));
+                    let mut lock = match stream.lock().poll_unpin(cx) {
+                        Poll::Ready(lock) => lock,
+                        Poll::Pending => return AsyncPollNext::Pending,
+                    };
 
                     let panic_waker = waker(Arc::new(PanicWaker));
                     let mut panic_cx = Context::from_waker(&panic_waker);
-                    let _ = ready!(lock.poll_next_unpin(&mut panic_cx));
 
-                    Poll::Ready(Some(()))
+                    match lock.poll_next_unpin(&mut panic_cx) {
+                        AsyncPollNext::Item(_) => AsyncPollNext::Item(()),
+                        AsyncPollNext::Pending => AsyncPollNext::Pending,
+                        AsyncPollNext::Done => AsyncPollNext::Done,
+                    }
                 });
 
                 block_on(st.next())
@@ -305,10 +324,16 @@ fn flatten_unordered() {
             let stream = stream.clone();
             move || {
                 let mut st = poll_fn(|cx| {
-                    let mut lock = ready!(stream.lock().poll_unpin(cx));
-                    let data = ready!(lock.poll_next_unpin(cx));
+                    let mut lock = match stream.lock().poll_unpin(cx) {
+                        Poll::Ready(lock) => lock,
+                        Poll::Pending => return AsyncPollNext::Pending,
+                    };
 
-                    Poll::Ready(data)
+                    match lock.poll_next_unpin(cx) {
+                        AsyncPollNext::Item(data) => AsyncPollNext::Item(data),
+                        AsyncPollNext::Pending => AsyncPollNext::Pending,
+                        AsyncPollNext::Done => AsyncPollNext::Done,
+                    }
                 });
 
                 block_on(st.next())
@@ -351,7 +376,9 @@ fn flatten_unordered() {
         })
     }
 
-    fn build_nested_fu<S: Stream + Unpin>(st: S) -> impl Stream<Item = S::Item> + Unpin
+    fn build_nested_fu<S: AsyncIterator + Unpin>(
+        st: S,
+    ) -> impl AsyncIterator<Item = S::Item> + Unpin
     where
         S::Item: Clone,
     {
@@ -396,6 +423,60 @@ fn flatten_unordered() {
         .unwrap();
 
     block_on(empty_state_move_handle);
+}
+
+struct PendingInnerStream;
+
+impl AsyncIterator for PendingInnerStream {
+    type Item = i32;
+
+    fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
+        AsyncPollNext::Pending
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Pending
+    }
+}
+
+struct DropAfterDoneBaseStream {
+    state: u8,
+    dropped: Rc<Cell<bool>>,
+}
+
+impl AsyncIterator for DropAfterDoneBaseStream {
+    type Item = PendingInnerStream;
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
+        match self.state {
+            0 => {
+                self.state = 1;
+                AsyncPollNext::Item(PendingInnerStream)
+            }
+            _ => AsyncPollNext::Done,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+}
+
+impl Drop for DropAfterDoneBaseStream {
+    fn drop(&mut self) {
+        self.dropped.set(true);
+    }
+}
+
+#[test]
+fn flatten_unordered_drops_base_stream_after_done() {
+    let dropped = Rc::new(Cell::new(false));
+    let base = DropAfterDoneBaseStream { state: 0, dropped: dropped.clone() };
+    let mut stream = base.flatten_unordered(None);
+    let mut cx = noop_context();
+
+    assert!(matches!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Pending));
+    assert!(dropped.get());
 }
 
 #[test]
@@ -448,8 +529,8 @@ fn take_until() {
         let stream = stream::poll_fn(move |_cx| {
             i += 1;
             match i {
-                1 => Poll::Ready(Some(1)),
-                2 => Poll::Ready(None),
+                1 => AsyncPollNext::Item(1),
+                2 => AsyncPollNext::Done,
                 _ => panic!("TakeUntil not fused"),
             }
         });
@@ -499,23 +580,198 @@ fn ready_chunks() {
     });
 }
 
+struct PendingThenReady {
+    value: i32,
+    pending: bool,
+    yielded: bool,
+}
+
+impl PendingThenReady {
+    fn new(value: i32) -> Self {
+        Self { value, pending: false, yielded: false }
+    }
+}
+
+impl AsyncIterator for PendingThenReady {
+    type Item = i32;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
+        if !self.pending {
+            self.pending = true;
+            cx.waker().wake_by_ref();
+            AsyncPollNext::Pending
+        } else if !self.yielded {
+            self.yielded = true;
+            AsyncPollNext::Item(self.value)
+        } else {
+            AsyncPollNext::Done
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        assert!(!self.pending || self.yielded);
+        Poll::Ready(())
+    }
+}
+
+#[test]
+fn poll_immediate_progress_buffers_pending_stream_item() {
+    let mut stream = stream::poll_immediate(PendingThenReady::new(1));
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(Poll::Pending));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(Poll::Ready(1)));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Done);
+}
+
+struct PendingThenReadyFuture {
+    pending: bool,
+    yielded: bool,
+}
+
+impl Future for PendingThenReadyFuture {
+    type Output = i32;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.pending {
+            self.pending = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        } else if !self.yielded {
+            self.yielded = true;
+            Poll::Ready(1)
+        } else {
+            panic!("future polled after completion")
+        }
+    }
+}
+
+#[test]
+fn future_poll_immediate_progress_buffers_pending_item() {
+    let mut stream =
+        future::poll_immediate(PendingThenReadyFuture { pending: false, yielded: false });
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(Poll::Pending));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(Poll::Ready(1)));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Done);
+}
+
+struct ReadyChunksSource {
+    state: u8,
+}
+
+impl AsyncIterator for ReadyChunksSource {
+    type Item = i32;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
+        match self.state {
+            0 => {
+                self.state = 1;
+                AsyncPollNext::Item(1)
+            }
+            1 => {
+                self.state = 2;
+                cx.waker().wake_by_ref();
+                AsyncPollNext::Pending
+            }
+            2 => {
+                self.state = 3;
+                AsyncPollNext::Item(2)
+            }
+            _ => AsyncPollNext::Done,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        assert_ne!(self.state, 2);
+        Poll::Ready(())
+    }
+}
+
+#[test]
+fn ready_chunks_progress_buffers_pending_stream_item() {
+    let mut stream = ReadyChunksSource { state: 0 }.ready_chunks(4);
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(vec![1]));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(vec![2]));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Done);
+}
+
+struct TryReadyChunksSource {
+    state: u8,
+}
+
+impl AsyncIterator for TryReadyChunksSource {
+    type Item = Result<i32, &'static str>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
+        match self.state {
+            0 => {
+                self.state = 1;
+                AsyncPollNext::Item(Ok(1))
+            }
+            1 => {
+                self.state = 2;
+                cx.waker().wake_by_ref();
+                AsyncPollNext::Pending
+            }
+            2 => {
+                self.state = 3;
+                AsyncPollNext::Item(Err("err"))
+            }
+            _ => AsyncPollNext::Done,
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        assert_ne!(self.state, 2);
+        Poll::Ready(())
+    }
+}
+
+#[test]
+fn try_ready_chunks_progress_buffers_pending_stream_error() {
+    let mut stream = TryReadyChunksSource { state: 0 }.try_ready_chunks(4);
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Item(Ok(vec![1])));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    match Pin::new(&mut stream).poll_next(&mut cx) {
+        AsyncPollNext::Item(Err(err)) => {
+            assert_eq!(err.0, Vec::<i32>::new());
+            assert_eq!(err.1, "err");
+        }
+        other => panic!("unexpected poll result: {:?}", other),
+    }
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), AsyncPollNext::Done);
+}
+
 struct SlowStream {
     times_should_poll: usize,
     times_polled: Rc<Cell<usize>>,
 }
-impl Stream for SlowStream {
+impl AsyncIterator for SlowStream {
     type Item = usize;
 
-    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> AsyncPollNext<Self::Item> {
         self.times_polled.set(self.times_polled.get() + 1);
         if self.times_polled.get() % 2 == 0 {
             cx.waker().wake_by_ref();
-            return Poll::Pending;
+            return AsyncPollNext::Pending;
         }
         if self.times_polled.get() >= self.times_should_poll {
-            return Poll::Ready(None);
+            return AsyncPollNext::Done;
         }
-        Poll::Ready(Some(self.times_polled.get()))
+        AsyncPollNext::Item(self.times_polled.get())
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 }
 
