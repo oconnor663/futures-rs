@@ -48,12 +48,14 @@ pub trait Stream {
     /// stream state:
     ///
     /// - `Poll::Pending` means that this stream's next value is not ready
-    ///   yet. Implementations will ensure that the current task will be notified
-    ///   when the next value may be ready.
+    ///   yet. Implementations will ensure that the current task will be notified when
+    ///   the next value may be ready. The caller must call `poll_next` again after a
+    ///   wakeup, not `poll_progress`.
     ///
     /// - `Poll::Ready(Some(val))` means that the stream has successfully
     ///   produced a value, `val`, and may produce further values on subsequent
-    ///   `poll_next` calls.
+    ///   `poll_next` calls. The caller must poll again promptly with either `poll_next`
+    ///   or `poll_progress`.
     ///
     /// - `Poll::Ready(None)` means that the stream has terminated, and
     ///   `poll_next` should not be invoked again.
@@ -74,6 +76,37 @@ pub trait Stream {
     ///
     /// [`fuse`]: https://docs.rs/futures/0.3/futures/stream/trait.StreamExt.html#method.fuse
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>>;
+
+    /// Allow the stream to make progress without producing a value.
+    ///
+    /// # Return value
+    ///
+    /// There are two possible return values, each indicating a distinct
+    /// stream state:
+    ///
+    /// - `Poll::Pending` means that more progress might be possible in the future, and a
+    ///   wakeup has been registered.
+    ///
+    /// - `Poll::Ready(())` means that no more progress is possible until the next call
+    ///   to `poll_next`. Further calls to `poll_progress` are allowed but generally have
+    ///   no effect.
+    ///
+    /// # Default implementation
+    ///
+    /// For compatibility, `poll_progress` has a default implementation that does nothing
+    /// and returns `Ready(())`. However, all implementations should override it. For
+    /// non-concurrent stream adapters, `poll_progress` usually only needs to forward
+    /// itself to any child streams. On the other hand, concurrent stream adapters like
+    /// [`Select`] and [`Buffered`] need to do the bookkeeping and polling necessary to
+    /// respect the `poll_next` contract for ther children (don't call `poll_progress`
+    /// when `poll_next` is pending).
+    ///
+    /// [`Select`]: ../../futures_util/stream/fn.select.html
+    /// [`Buffered`]: ../../futures_util/stream/trait.StreamExt.html#method.buffered
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        _ = cx;
+        Poll::Ready(())
+    }
 
     /// Returns the bounds on the remaining length of the stream.
     ///
