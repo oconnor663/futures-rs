@@ -671,6 +671,16 @@ fn poll_immediate_resumes_pending_next_from_poll_progress() {
 }
 
 #[test]
+fn future_poll_immediate_buffers_output_from_poll_progress() {
+    let mut stream = future::poll_immediate(future::ready(17));
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Poll::Ready(17))));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(None));
+}
+
+#[test]
 fn take_until_progress_waits_for_stop_future() {
     let mut stream = stream::pending::<()>().take_until(future::pending::<()>());
     let mut cx = noop_context();
@@ -706,6 +716,17 @@ fn adapter_poll_progress_panics_while_poll_next_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let mut stream = ProgressCountingStream { yielded: false, progress_polls }
         .then(|()| future::pending::<()>());
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+}
+
+#[test]
+#[should_panic]
+fn chunks_poll_progress_panics_with_partial_chunk() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let mut stream = ProgressCountingStream { yielded: false, progress_polls }.chunks(2);
     let mut cx = noop_context();
 
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());

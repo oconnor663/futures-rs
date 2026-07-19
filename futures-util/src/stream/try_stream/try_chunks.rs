@@ -81,6 +81,12 @@ impl<St: TryStream> Stream for TryChunks<St> {
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.items.is_empty());
+        this.stream.poll_progress(cx)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         let chunk_len = usize::from(!self.items.is_empty());
         let (lower, upper) = self.stream.size_hint();

@@ -10,9 +10,10 @@ pin_project! {
     /// It will never return [Poll::Pending](core::task::Poll::Pending)
     #[derive(Debug, Clone)]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct PollImmediate<T> {
+    pub struct PollImmediate<F: Future> {
         #[pin]
-        future: Option<T>
+        future: Option<F>,
+        output: Option<F::Output>,
     }
 }
 
@@ -25,6 +26,11 @@ where
     #[inline]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let mut this = self.project();
+        if let Some(output) = this.output.take() {
+            this.future.set(None);
+            return Poll::Ready(Some(output));
+        }
+
         let inner =
             this.future.as_mut().as_pin_mut().expect("PollImmediate polled after completion");
         match inner.poll(cx) {
@@ -77,6 +83,11 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        if let Some(output) = this.output.take() {
+            this.future.set(None);
+            return Poll::Ready(Some(Poll::Ready(output)));
+        }
+
         match this.future.as_mut().as_pin_mut() {
             // inner is gone, so we can signal that the stream is closed.
             None => Poll::Ready(None),
@@ -84,6 +95,21 @@ where
                 this.future.set(None);
                 t
             }))),
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.output.is_some() || this.future.is_none() {
+            return Poll::Ready(());
+        }
+
+        match this.future.as_mut().as_pin_mut().unwrap().poll(cx) {
+            Poll::Ready(output) => {
+                *this.output = Some(output);
+                Poll::Ready(())
+            }
+            Poll::Pending => Poll::Pending,
         }
     }
 }
@@ -127,5 +153,8 @@ where
 /// # });
 /// ```
 pub fn poll_immediate<F: Future>(f: F) -> PollImmediate<F> {
-    assert_future::<Option<F::Output>, PollImmediate<F>>(PollImmediate { future: Some(f) })
+    assert_future::<Option<F::Output>, PollImmediate<F>>(PollImmediate {
+        future: Some(f),
+        output: None,
+    })
 }
