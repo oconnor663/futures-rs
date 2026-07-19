@@ -612,6 +612,18 @@ fn forwarding_adapter_forwards_poll_progress() {
 }
 
 #[test]
+fn once_buffers_output_from_poll_progress() {
+    let mut stream = stream::once(future::ready(17));
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(stream.size_hint(), (1, Some(1)));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(17)));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(None));
+}
+
+#[test]
 fn for_each_polls_progress_while_body_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let stream = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };

@@ -56,6 +56,7 @@ delegate_all!(
     IntoStream<F>(
         crate::stream::Once<F>
     ): Debug + Stream + FusedStream + New[|x: F| crate::stream::Once::new(x)]
+    where F: Future
 );
 
 delegate_all!(
