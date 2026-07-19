@@ -47,10 +47,13 @@ where
         let mut this = self.project();
         Poll::Ready(loop {
             if let Some(s) = this.next.as_mut().as_pin_mut() {
-                if let Some(item) = ready!(s.poll_next(cx)) {
-                    break Some(item);
-                } else {
-                    this.next.set(None);
+                match s.poll_next(cx) {
+                    Poll::Ready(Some(item)) => break Some(item),
+                    Poll::Ready(None) => this.next.set(None),
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
                 }
             } else if let Some(s) = ready!(this.stream.as_mut().poll_next(cx)) {
                 this.next.set(Some(s));
@@ -58,6 +61,21 @@ where
                 break None;
             }
         })
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if let Some(next) = this.next.as_pin_mut() {
+            let next_progress = next.poll_progress(cx);
+            let stream_progress = this.stream.poll_progress(cx);
+            if next_progress.is_pending() || stream_progress.is_pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        } else {
+            this.stream.poll_progress(cx)
+        }
     }
 }
 

@@ -99,6 +99,13 @@ where
             }
         })
     }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.project() {
+            FlattenProj::First { .. } | FlattenProj::Empty => Poll::Ready(()),
+            FlattenProj::Second { f } => f.poll_progress(cx),
+        }
+    }
 }
 
 #[cfg(feature = "sink")]

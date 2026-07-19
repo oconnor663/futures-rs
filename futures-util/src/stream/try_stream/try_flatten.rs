@@ -1,5 +1,4 @@
 use core::pin::Pin;
-use futures_core::ready;
 use futures_core::stream::{FusedStream, Stream, TryStream};
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
@@ -58,17 +57,39 @@ where
 
         Poll::Ready(loop {
             if let Some(s) = this.next.as_mut().as_pin_mut() {
-                if let Some(item) = ready!(s.try_poll_next(cx)?) {
-                    break Some(Ok(item));
-                } else {
-                    this.next.set(None);
+                match s.try_poll_next(cx) {
+                    Poll::Ready(Some(Ok(item))) => break Some(Ok(item)),
+                    Poll::Ready(Some(Err(error))) => break Some(Err(error)),
+                    Poll::Ready(None) => this.next.set(None),
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
                 }
-            } else if let Some(s) = ready!(this.stream.as_mut().try_poll_next(cx)?) {
-                this.next.set(Some(s));
             } else {
-                break None;
+                match this.stream.as_mut().try_poll_next(cx) {
+                    Poll::Ready(Some(Ok(s))) => this.next.set(Some(s)),
+                    Poll::Ready(Some(Err(error))) => break Some(Err(error.into())),
+                    Poll::Ready(None) => break None,
+                    Poll::Pending => return Poll::Pending,
+                }
             }
         })
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if let Some(next) = this.next.as_pin_mut() {
+            let next_progress = next.poll_progress(cx);
+            let stream_progress = this.stream.poll_progress(cx);
+            if next_progress.is_pending() || stream_progress.is_pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        } else {
+            this.stream.poll_progress(cx)
+        }
     }
 }
 
