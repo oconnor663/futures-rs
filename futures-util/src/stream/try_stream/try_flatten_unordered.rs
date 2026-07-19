@@ -90,6 +90,10 @@ impl<T> Stream for Single<T> {
         Poll::Ready(self.0.take())
     }
 
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.0.as_ref().map_or((0, Some(0)), |_| (1, Some(1)))
     }
@@ -148,6 +152,10 @@ where
         };
 
         Poll::Ready(Some(out))
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
     }
 }
 

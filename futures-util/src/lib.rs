@@ -95,6 +95,12 @@ macro_rules! delegate_stream {
         ) -> core::task::Poll<Option<Self::Item>> {
             self.project().$field.poll_next(cx)
         }
+        fn poll_progress(
+            self: core::pin::Pin<&mut Self>,
+            cx: &mut core::task::Context<'_>,
+        ) -> core::task::Poll<()> {
+            self.project().$field.poll_progress(cx)
+        }
         fn size_hint(&self) -> (usize, Option<usize>) {
             self.$field.size_hint()
         }

@@ -46,6 +46,21 @@ impl<St: Stream + UnwindSafe> Stream for CatchUnwind<St> {
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if *this.caught_unwind {
+            Poll::Ready(())
+        } else {
+            match catch_unwind(AssertUnwindSafe(|| this.stream.as_mut().poll_progress(cx))) {
+                Ok(poll) => poll,
+                Err(_) => {
+                    *this.caught_unwind = true;
+                    Poll::Ready(())
+                }
+            }
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.caught_unwind {
             (0, Some(0))

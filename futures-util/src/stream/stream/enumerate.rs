@@ -47,6 +47,10 @@ impl<St: Stream> Stream for Enumerate<St> {
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.stream.size_hint()
     }

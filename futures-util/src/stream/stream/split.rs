@@ -40,6 +40,10 @@ impl<S: Stream> Stream for SplitStream<S> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
         ready!(self.0.poll_lock(cx)).as_pin_mut().poll_next(cx)
     }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        ready!(self.0.poll_lock(cx)).as_pin_mut().poll_progress(cx)
+    }
 }
 
 #[allow(non_snake_case)]

@@ -80,12 +80,24 @@ where
         // If we've got an item buffered already, we need to write it to the
         // sink before we can do anything else
         if let Some(item) = this.buffered.take() {
-            ready!(this.try_start_send(cx, item))?
+            match this.try_start_send(cx, item)? {
+                Poll::Ready(()) => {}
+                Poll::Pending => {
+                    _ = Pin::new(&mut this.stream).poll_progress(cx);
+                    return Poll::Pending;
+                }
+            }
         }
 
         loop {
             match this.stream.try_poll_next_unpin(cx)? {
-                Poll::Ready(Some(item)) => ready!(this.try_start_send(cx, item))?,
+                Poll::Ready(Some(item)) => match this.try_start_send(cx, item)? {
+                    Poll::Ready(()) => {}
+                    Poll::Pending => {
+                        _ = Pin::new(&mut this.stream).poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                },
                 Poll::Ready(None) => {
                     ready!(Pin::new(&mut this.sink).poll_flush(cx))?;
                     return Poll::Ready(Ok(()));

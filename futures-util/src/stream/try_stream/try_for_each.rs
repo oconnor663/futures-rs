@@ -54,7 +54,13 @@ where
         let mut this = self.project();
         loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
-                ready!(fut.try_poll(cx))?;
+                match fut.try_poll(cx) {
+                    Poll::Ready(result) => result?,
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                }
                 this.future.set(None);
             } else {
                 match ready!(this.stream.as_mut().try_poll_next(cx)?) {

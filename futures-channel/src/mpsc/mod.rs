@@ -1146,6 +1146,10 @@ impl<T> Stream for Receiver<T> {
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if let Some(inner) = &self.inner {
             decode_state(inner.state.load(SeqCst)).size_hint()
@@ -1338,6 +1342,10 @@ impl<T> Stream for UnboundedReceiver<T> {
                 self.next_message()
             }
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

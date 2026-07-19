@@ -57,6 +57,15 @@ impl<S: Stream> Stream for Fuse<S> {
         Poll::Ready(item)
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if *this.done {
+            Poll::Ready(())
+        } else {
+            this.stream.poll_progress(cx)
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.done {
             (0, Some(0))

@@ -116,4 +116,10 @@ where
             Poll::Ready(None)
         }
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.state.project_future().is_none());
+        Poll::Ready(())
+    }
 }

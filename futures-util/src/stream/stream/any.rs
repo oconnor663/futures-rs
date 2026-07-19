@@ -68,7 +68,13 @@ where
         Poll::Ready(loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
                 // we're currently processing a future to produce a new value
-                let res = ready!(fut.poll(cx));
+                let res = match fut.poll(cx) {
+                    Poll::Ready(res) => res,
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                };
                 this.future.set(None);
                 if res {
                     *this.done = true;

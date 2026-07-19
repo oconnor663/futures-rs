@@ -23,6 +23,10 @@ impl<A, F: FnMut() -> A> Stream for RepeatWith<F> {
         Poll::Ready(Some((&mut self.repeater)()))
     }
 
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (usize::MAX, None)
     }

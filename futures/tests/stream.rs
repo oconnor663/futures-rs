@@ -575,3 +575,61 @@ fn any() {
         assert!(!any);
     });
 }
+
+struct ProgressCountingStream {
+    yielded: bool,
+    progress_polls: Rc<Cell<usize>>,
+}
+
+impl Stream for ProgressCountingStream {
+    type Item = ();
+
+    fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.yielded {
+            Poll::Pending
+        } else {
+            self.yielded = true;
+            Poll::Ready(Some(()))
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        self.progress_polls.set(self.progress_polls.get() + 1);
+        Poll::Pending
+    }
+}
+
+#[test]
+fn forwarding_adapter_forwards_poll_progress() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let mut stream =
+        ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() }
+            .map(|()| ());
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+fn for_each_polls_progress_while_body_is_pending() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let stream = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
+    let mut consumer = stream.for_each(|()| future::pending());
+    let mut cx = noop_context();
+
+    assert!(consumer.poll_unpin(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+#[should_panic]
+fn adapter_poll_progress_panics_while_poll_next_is_pending() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let mut stream = ProgressCountingStream { yielded: false, progress_polls }
+        .then(|()| future::pending::<()>());
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+}

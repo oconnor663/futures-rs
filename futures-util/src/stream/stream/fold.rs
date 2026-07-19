@@ -69,7 +69,13 @@ where
         Poll::Ready(loop {
             if let Some(fut) = this.future.as_mut().as_pin_mut() {
                 // we're currently processing a future to produce a new accum value
-                *this.accum = Some(ready!(fut.poll(cx)));
+                *this.accum = Some(match fut.poll(cx) {
+                    Poll::Ready(accum) => accum,
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                });
                 this.future.set(None);
             } else if this.accum.is_some() {
                 // we're waiting on a new item from the stream

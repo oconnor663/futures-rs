@@ -47,6 +47,14 @@ where
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.remaining == 0 {
+            Poll::Ready(())
+        } else {
+            self.project().stream.poll_progress(cx)
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.remaining == 0 {
             return (0, Some(0));

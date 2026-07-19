@@ -43,6 +43,10 @@ where
         Poll::Ready(Some(self.item.clone()))
     }
 
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (usize::MAX, None)
     }

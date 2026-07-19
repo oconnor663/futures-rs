@@ -174,6 +174,10 @@ impl<St: Stream01> Stream03 for Compat01As03<St> {
             Async01::NotReady => task03::Poll::Pending,
         }
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> task03::Poll<()> {
+        task03::Poll::Ready(())
+    }
 }
 
 /// Converts a futures 0.1 Sink object to a futures 0.3-compatible version
@@ -234,6 +238,10 @@ where
             Async01::Ready(None) => task03::Poll::Ready(None),
             Async01::NotReady => task03::Poll::Pending,
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> task03::Poll<()> {
+        task03::Poll::Ready(())
     }
 }
 

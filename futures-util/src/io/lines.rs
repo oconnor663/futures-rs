@@ -47,4 +47,8 @@ impl<R: AsyncBufRead> Stream for Lines<R> {
         }
         Poll::Ready(Some(Ok(mem::take(this.buf))))
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
 }

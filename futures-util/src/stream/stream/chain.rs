@@ -56,6 +56,21 @@ where
         this.second.poll_next(cx)
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        if let Some(first) = this.first.as_pin_mut() {
+            let first_progress = first.poll_progress(cx);
+            let second_progress = this.second.poll_progress(cx);
+            if first_progress.is_pending() || second_progress.is_pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        } else {
+            this.second.poll_progress(cx)
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if let Some(first) = &self.first {
             let (first_lower, first_upper) = first.size_hint();

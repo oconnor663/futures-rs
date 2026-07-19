@@ -52,7 +52,13 @@ where
             // If we've got an item buffered already, we need to write it to the
             // sink before we can do anything else
             if buffered_item.is_some() {
-                ready!(si.as_mut().poll_ready(cx))?;
+                match si.as_mut().poll_ready(cx)? {
+                    Poll::Ready(()) => {}
+                    Poll::Pending => {
+                        _ = stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                }
                 si.as_mut().start_send(buffered_item.take().unwrap())?;
             }
 

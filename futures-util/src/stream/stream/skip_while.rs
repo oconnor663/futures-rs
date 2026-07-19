@@ -79,7 +79,13 @@ where
 
         Poll::Ready(loop {
             if let Some(fut) = this.pending_fut.as_mut().as_pin_mut() {
-                let skipped = ready!(fut.poll(cx));
+                let skipped = match fut.poll(cx) {
+                    Poll::Ready(skipped) => skipped,
+                    Poll::Pending => {
+                        _ = this.stream.poll_progress(cx);
+                        return Poll::Pending;
+                    }
+                };
                 let item = this.pending_item.take();
                 this.pending_fut.set(None);
                 if !skipped {
@@ -93,6 +99,12 @@ where
                 break None;
             }
         })
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.pending_fut.is_none());
+        this.stream.poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {

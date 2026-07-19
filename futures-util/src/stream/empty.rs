@@ -33,6 +33,10 @@ impl<T> Stream for Empty<T> {
         Poll::Ready(None)
     }
 
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, Some(0))
     }

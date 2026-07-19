@@ -138,6 +138,13 @@ where
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.as_pin_mut() {
+            Either::Left(x) => x.poll_progress(cx),
+            Either::Right(x) => x.poll_progress(cx),
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         match self {
             Self::Left(x) => x.size_hint(),

@@ -147,6 +147,10 @@ impl<S: ?Sized + Stream + Unpin> Stream for &mut S {
         S::poll_next(Pin::new(&mut **self), cx)
     }
 
+    fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        S::poll_progress(Pin::new(&mut **self), cx)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         (**self).size_hint()
     }
@@ -161,6 +165,10 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.get_mut().as_mut().poll_next(cx)
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.get_mut().as_mut().poll_progress(cx)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -252,6 +260,10 @@ mod if_alloc {
             Pin::new(&mut **self).poll_next(cx)
         }
 
+        fn poll_progress(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            Pin::new(&mut **self).poll_progress(cx)
+        }
+
         fn size_hint(&self) -> (usize, Option<usize>) {
             (**self).size_hint()
         }
@@ -263,6 +275,10 @@ mod if_alloc {
 
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<S::Item>> {
             unsafe { self.map_unchecked_mut(|x| &mut x.0) }.poll_next(cx)
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            unsafe { self.map_unchecked_mut(|x| &mut x.0) }.poll_progress(cx)
         }
 
         fn size_hint(&self) -> (usize, Option<usize>) {

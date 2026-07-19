@@ -42,6 +42,10 @@ where
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().stream.poll_progress(cx)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         // the cycle stream is either empty or infinite
         match self.orig.size_hint() {

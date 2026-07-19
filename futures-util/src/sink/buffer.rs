@@ -51,6 +51,10 @@ where
         self.project().sink.poll_next(cx)
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.project().sink.poll_progress(cx)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.sink.size_hint()
     }

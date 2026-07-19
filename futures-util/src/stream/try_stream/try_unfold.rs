@@ -119,4 +119,10 @@ where
             }
         }
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.fut.is_none());
+        Poll::Ready(())
+    }
 }
