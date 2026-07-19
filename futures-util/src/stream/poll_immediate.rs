@@ -9,9 +9,11 @@ pin_project! {
     /// It will never return [Poll::Pending](core::task::Poll::Pending)
     #[derive(Debug, Clone)]
     #[must_use = "futures do nothing unless you `.await` or poll them"]
-    pub struct PollImmediate<S> {
+    pub struct PollImmediate<S: Stream> {
         #[pin]
-        stream: Option<S>
+        stream: Option<S>,
+        item: Option<S::Item>,
+        next_item_wanted: bool,
     }
 }
 
@@ -23,6 +25,10 @@ where
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let mut this = self.project();
+        if let Some(item) = this.item.take() {
+            return Poll::Ready(Some(Poll::Ready(item)));
+        }
+
         let stream = match this.stream.as_mut().as_pin_mut() {
             // inner is gone, so we can continue to signal that the stream is closed.
             None => return Poll::Ready(None),
@@ -30,23 +36,60 @@ where
         };
 
         match stream.poll_next(cx) {
-            Poll::Ready(Some(t)) => Poll::Ready(Some(Poll::Ready(t))),
+            Poll::Ready(Some(t)) => {
+                *this.next_item_wanted = false;
+                Poll::Ready(Some(Poll::Ready(t)))
+            }
             Poll::Ready(None) => {
+                *this.next_item_wanted = false;
                 this.stream.set(None);
                 Poll::Ready(None)
             }
-            Poll::Pending => Poll::Ready(Some(Poll::Pending)),
+            Poll::Pending => {
+                *this.next_item_wanted = true;
+                Poll::Ready(Some(Poll::Pending))
+            }
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        if this.item.is_some() || this.stream.is_none() {
+            return Poll::Ready(());
+        }
+
+        let stream = this.stream.as_mut().as_pin_mut().unwrap();
+        if *this.next_item_wanted {
+            match stream.poll_next(cx) {
+                Poll::Ready(Some(item)) => {
+                    *this.next_item_wanted = false;
+                    *this.item = Some(item);
+                    Poll::Ready(())
+                }
+                Poll::Ready(None) => {
+                    *this.next_item_wanted = false;
+                    this.stream.set(None);
+                    Poll::Ready(())
+                }
+                Poll::Pending => Poll::Pending,
+            }
+        } else {
+            stream.poll_progress(cx)
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.as_ref().map_or((0, Some(0)), Stream::size_hint)
+        let item_len = usize::from(self.item.is_some());
+        let (lower, upper) = self.stream.as_ref().map_or((0, Some(0)), Stream::size_hint);
+        let lower = lower.saturating_add(item_len);
+        let upper = upper.and_then(|upper| upper.checked_add(item_len));
+        (lower, upper)
     }
 }
 
 impl<S: Stream> super::FusedStream for PollImmediate<S> {
     fn is_terminated(&self) -> bool {
-        self.stream.is_none()
+        self.stream.is_none() && self.item.is_none()
     }
 }
 
@@ -76,5 +119,9 @@ impl<S: Stream> super::FusedStream for PollImmediate<S> {
 /// # });
 /// ```
 pub fn poll_immediate<S: Stream>(s: S) -> PollImmediate<S> {
-    super::assert_stream::<Poll<S::Item>, PollImmediate<S>>(PollImmediate { stream: Some(s) })
+    super::assert_stream::<Poll<S::Item>, PollImmediate<S>>(PollImmediate {
+        stream: Some(s),
+        item: None,
+        next_item_wanted: false,
+    })
 }

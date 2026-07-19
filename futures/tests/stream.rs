@@ -624,6 +624,53 @@ fn once_buffers_output_from_poll_progress() {
 }
 
 #[test]
+fn poll_immediate_resumes_pending_next_from_poll_progress() {
+    struct PendingThenReady {
+        next_polls: Rc<Cell<usize>>,
+        progress_polls: Rc<Cell<usize>>,
+    }
+
+    impl Stream for PendingThenReady {
+        type Item = i32;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let next_polls = self.next_polls.get() + 1;
+            self.next_polls.set(next_polls);
+            match next_polls {
+                1 => Poll::Pending,
+                2 => Poll::Ready(Some(17)),
+                _ => Poll::Ready(None),
+            }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            self.progress_polls.set(self.progress_polls.get() + 1);
+            Poll::Ready(())
+        }
+    }
+
+    let next_polls = Rc::new(Cell::new(0));
+    let progress_polls = Rc::new(Cell::new(0));
+    let mut stream = stream::poll_immediate(PendingThenReady {
+        next_polls: next_polls.clone(),
+        progress_polls: progress_polls.clone(),
+    });
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Poll::Pending)));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.get(), 2);
+    assert_eq!(progress_polls.get(), 0);
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.get(), 2);
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Poll::Ready(17))));
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
 fn for_each_polls_progress_while_body_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let stream = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
