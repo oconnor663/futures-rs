@@ -97,7 +97,27 @@ where
         } else if this.stream1.is_done() || this.stream2.is_done() {
             Poll::Ready(None)
         } else {
+            if this.queued1.is_some() {
+                _ = this.stream1.poll_progress(cx);
+            }
+            if this.queued2.is_some() {
+                _ = this.stream2.poll_progress(cx);
+            }
             Poll::Pending
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let this = self.project();
+        assert!(this.queued1.is_none());
+        assert!(this.queued2.is_none());
+
+        let progress1 = this.stream1.poll_progress(cx);
+        let progress2 = this.stream2.poll_progress(cx);
+        if progress1.is_pending() || progress2.is_pending() {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
         }
     }
 
