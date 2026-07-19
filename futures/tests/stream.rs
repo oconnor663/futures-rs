@@ -671,6 +671,25 @@ fn poll_immediate_resumes_pending_next_from_poll_progress() {
 }
 
 #[test]
+fn take_until_progress_waits_for_stop_future() {
+    let mut stream = stream::pending::<()>().take_until(future::pending::<()>());
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_pending());
+}
+
+#[test]
+fn take_until_progress_stops_when_stop_future_completes() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
+    let mut stream = inner.take_until(future::ready(()));
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(progress_polls.get(), 0);
+}
+
+#[test]
 fn for_each_polls_progress_while_body_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let stream = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };

@@ -138,6 +138,32 @@ where
         }
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        let mut future_progress = Poll::Ready(());
+
+        if let Some(f) = this.fut.as_mut().as_pin_mut() {
+            match f.poll(cx) {
+                Poll::Ready(result) => {
+                    this.fut.set(None);
+                    *this.fut_result = Some(result);
+                }
+                Poll::Pending => future_progress = Poll::Pending,
+            }
+        }
+
+        if !*this.free && this.fut.is_none() {
+            Poll::Ready(())
+        } else {
+            let stream_progress = this.stream.poll_progress(cx);
+            if future_progress.is_pending() || stream_progress.is_pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }
+        }
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         if self.is_stopped() {
             return (0, Some(0));
