@@ -21,6 +21,10 @@ fn test_split() {
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T::Item>> {
             self.project().stream.poll_next(cx)
         }
+
+        fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            self.project().stream.poll_progress(cx)
+        }
     }
 
     impl<T, U: Sink<Item>, Item> Sink<Item> for Join<T, U> {

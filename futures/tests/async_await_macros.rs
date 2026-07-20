@@ -357,6 +357,67 @@ fn stream_select() {
     });
 }
 
+#[test]
+fn stream_select_progress_buffers_per_child() {
+    use futures::stream::Stream;
+    use std::cell::Cell;
+    use std::pin::Pin;
+    use std::rc::Rc;
+
+    struct CountPolls {
+        id: usize,
+        item: Option<usize>,
+        next_polls: Rc<[Cell<usize>; 3]>,
+        progress_polls: Rc<[Cell<usize>; 3]>,
+    }
+
+    impl Stream for CountPolls {
+        type Item = usize;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.next_polls[self.id].set(self.next_polls[self.id].get() + 1);
+            match self.item.take() {
+                Some(item) => Poll::Ready(Some(item)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            self.progress_polls[self.id].set(self.progress_polls[self.id].get() + 1);
+            Poll::Ready(())
+        }
+    }
+
+    let next_polls = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let progress_polls = Rc::new([Cell::new(0), Cell::new(0), Cell::new(0)]);
+    let make_stream = |id| CountPolls {
+        id,
+        item: Some(id),
+        next_polls: next_polls.clone(),
+        progress_polls: progress_polls.clone(),
+    };
+    let mut selected = stream_select!(make_stream(0), make_stream(1), make_stream(2));
+    let mut cx = futures_test::task::noop_context();
+
+    assert!(Pin::new(&mut selected).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.iter().map(Cell::get).collect::<Vec<_>>(), [1, 1, 1]);
+
+    // Each child has a buffered item, so none of them may be polled for another one.
+    assert!(Pin::new(&mut selected).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.iter().map(Cell::get).collect::<Vec<_>>(), [1, 1, 1]);
+
+    let Poll::Ready(Some(first)) = Pin::new(&mut selected).poll_next(&mut cx) else { panic!() };
+    let Poll::Ready(Some(second)) = Pin::new(&mut selected).poll_next(&mut cx) else { panic!() };
+    assert_ne!(first, second);
+
+    // Accepting the second item resumes the first child, while the second is just yielded.
+    assert!(Pin::new(&mut selected).poll_progress(&mut cx).is_pending());
+    assert_eq!(next_polls[first].get(), 2);
+    assert_eq!(next_polls[second].get(), 1);
+    let third = 3 - first - second;
+    assert_eq!(next_polls[third].get(), 1);
+}
+
 #[cfg_attr(not(target_pointer_width = "64"), ignore)]
 #[test]
 fn join_size() {

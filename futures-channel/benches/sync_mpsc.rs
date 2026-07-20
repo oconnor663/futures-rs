@@ -92,6 +92,10 @@ impl Stream for TestSender {
         assert_eq!(Poll::Pending, tx.as_mut().poll_flush(cx));
         Poll::Ready(Some(this.last))
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
 }
 
 /// Single producers, single consumer

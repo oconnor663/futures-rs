@@ -99,6 +99,10 @@ fn flatten_unordered() {
                 Poll::Ready(self.data.pop())
             }
         }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
     }
 
     struct Interchanger {
@@ -134,6 +138,10 @@ fn flatten_unordered() {
                     wake_immediately: self.wake_immediately && self.base % 2 == 0,
                 }))
             }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
         }
     }
 
@@ -517,6 +525,10 @@ impl Stream for SlowStream {
         }
         Poll::Ready(Some(self.times_polled.get()))
     }
+
+    fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+        Poll::Ready(())
+    }
 }
 
 #[test]
@@ -827,6 +839,10 @@ fn select_with_strategy_does_not_consult_strategy_for_buffered_item() {
                 _ => Poll::Pending,
             }
         }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
     }
 
     let strategy_calls = Rc::new(Cell::new(0));
@@ -920,6 +936,10 @@ fn select_with_strategy_progresses_pending_side_while_buffer_is_full() {
             } else {
                 Poll::Pending
             }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
         }
     }
 

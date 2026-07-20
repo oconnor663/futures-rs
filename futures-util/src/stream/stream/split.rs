@@ -177,6 +177,10 @@ mod tests {
         fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             todo!()
         }
+
+        fn poll_progress(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            todo!()
+        }
     }
 
     impl<Item> Sink<Item> for NopStream<Item> {

@@ -32,6 +32,10 @@ fn failed_future() {
         fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             panic!()
         }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            panic!()
+        }
     }
 
     let future_of_a_stream = err::<PanickingStream<bool, u32>, _>(10);
@@ -48,6 +52,9 @@ fn assert_impls() {
     impl<T, E, Item> Stream for StreamSink<T, E, Item> {
         type Item = Result<T, E>;
         fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            panic!()
+        }
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
             panic!()
         }
     }

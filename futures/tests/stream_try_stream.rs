@@ -101,6 +101,10 @@ fn try_flatten_unordered() {
                 Poll::Ready(Some(out))
             }
         }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            Poll::Ready(())
+        }
     }
 
     block_on(async move {
