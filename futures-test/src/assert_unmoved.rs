@@ -63,6 +63,10 @@ impl<St: Stream> Stream for AssertUnmoved<St> {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         self.poll_with(|s| s.poll_next(cx))
     }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_with(|s| s.poll_progress(cx))
+    }
 }
 
 impl<St: FusedStream> FusedStream for AssertUnmoved<St> {

@@ -57,18 +57,33 @@ impl InternalState {
             _ => {}
         }
     }
+
+    fn is_finished(&self, ps: PollNext) -> bool {
+        matches!(
+            (self, ps),
+            (Self::LeftFinished | Self::BothFinished, PollNext::Left)
+                | (Self::RightFinished | Self::BothFinished, PollNext::Right)
+        )
+    }
 }
 
 pin_project! {
     /// Stream for the [`select_with_strategy()`] function. See function docs for details.
     #[must_use = "streams do nothing unless polled"]
     #[project = SelectWithStrategyProj]
-    pub struct SelectWithStrategy<St1, St2, Clos, State> {
+    pub struct SelectWithStrategy<St1, St2, Clos, State>
+    where
+        St1: Stream,
+        St2: Stream<Item = St1::Item>,
+    {
         #[pin]
         stream1: St1,
         #[pin]
         stream2: St2,
         internal_state: InternalState,
+        queued: Option<(PollNext, St1::Item)>,
+        stream1_pending: bool,
+        stream2_pending: bool,
         state: State,
         clos: Clos,
     }
@@ -152,11 +167,18 @@ where
         stream2,
         state: Default::default(),
         internal_state: InternalState::Start,
+        queued: None,
+        stream1_pending: false,
+        stream2_pending: false,
         clos: which,
     })
 }
 
-impl<St1, St2, Clos, State> SelectWithStrategy<St1, St2, Clos, State> {
+impl<St1, St2, Clos, State> SelectWithStrategy<St1, St2, Clos, State>
+where
+    St1: Stream,
+    St2: Stream<Item = St1::Item>,
+{
     /// Acquires a reference to the underlying streams that this combinator is
     /// pulling from.
     pub fn get_ref(&self) -> (&St1, &St2) {
@@ -215,9 +237,107 @@ where
     St1: Stream,
     St2: Stream<Item = St1::Item>,
 {
+    if select.internal_state.is_finished(side) {
+        return Poll::Ready(None);
+    }
+
     match side {
-        PollNext::Left => select.stream1.as_mut().poll_next(cx),
-        PollNext::Right => select.stream2.as_mut().poll_next(cx),
+        PollNext::Left => match select.stream1.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                *select.stream1_pending = false;
+                Poll::Ready(Some(item))
+            }
+            Poll::Pending => {
+                *select.stream1_pending = true;
+                Poll::Pending
+            }
+            Poll::Ready(None) => {
+                *select.stream1_pending = false;
+                select.internal_state.finish(PollNext::Left);
+                Poll::Ready(None)
+            }
+        },
+        PollNext::Right => match select.stream2.as_mut().poll_next(cx) {
+            Poll::Ready(Some(item)) => {
+                *select.stream2_pending = false;
+                Poll::Ready(Some(item))
+            }
+            Poll::Pending => {
+                *select.stream2_pending = true;
+                Poll::Pending
+            }
+            Poll::Ready(None) => {
+                *select.stream2_pending = false;
+                select.internal_state.finish(PollNext::Right);
+                Poll::Ready(None)
+            }
+        },
+    }
+}
+
+#[inline]
+fn poll_side_to_buffer<St1, St2, Clos, State>(
+    select: &mut SelectWithStrategyProj<'_, St1, St2, Clos, State>,
+    side: PollNext,
+    cx: &mut Context<'_>,
+) -> Poll<()>
+where
+    St1: Stream,
+    St2: Stream<Item = St1::Item>,
+{
+    if select.internal_state.is_finished(side) {
+        return Poll::Ready(());
+    }
+    if select.queued.is_some() {
+        return Poll::Pending;
+    }
+
+    match poll_side(select, side, cx) {
+        Poll::Ready(Some(item)) => {
+            *select.queued = Some((side, item));
+            Poll::Ready(())
+        }
+        Poll::Ready(None) => Poll::Ready(()),
+        Poll::Pending => Poll::Pending,
+    }
+}
+
+#[inline]
+fn poll_side_progress<St1, St2, Clos, State>(
+    select: &mut SelectWithStrategyProj<'_, St1, St2, Clos, State>,
+    side: PollNext,
+    cx: &mut Context<'_>,
+) -> Poll<()>
+where
+    St1: Stream,
+    St2: Stream<Item = St1::Item>,
+{
+    if select.internal_state.is_finished(side) {
+        return Poll::Ready(());
+    }
+
+    let was_pending = match side {
+        PollNext::Left => *select.stream1_pending,
+        PollNext::Right => *select.stream2_pending,
+    };
+    if was_pending && select.queued.is_some() {
+        _ = match side {
+            PollNext::Left => select.stream1.as_mut().poll_progress(cx),
+            PollNext::Right => select.stream2.as_mut().poll_progress(cx),
+        };
+        return Poll::Pending;
+    }
+    if was_pending && poll_side_to_buffer(select, side, cx).is_pending() {
+        return Poll::Pending;
+    }
+
+    if select.internal_state.is_finished(side) {
+        return Poll::Ready(());
+    }
+
+    match side {
+        PollNext::Left => select.stream1.as_mut().poll_progress(cx),
+        PollNext::Right => select.stream2.as_mut().poll_progress(cx),
     }
 }
 
@@ -264,6 +384,10 @@ where
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St1::Item>> {
         let mut this = self.project();
 
+        if let Some((_, item)) = this.queued.take() {
+            return Poll::Ready(Some(item));
+        }
+
         match this.internal_state {
             InternalState::Start => {
                 let next_side = (this.clos)(this.state);
@@ -286,12 +410,30 @@ where
             InternalState::BothFinished => Poll::Ready(None),
         }
     }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+        match this.internal_state {
+            InternalState::Start => {
+                let left = poll_side_progress(&mut this, PollNext::Left, cx);
+                let right = poll_side_progress(&mut this, PollNext::Right, cx);
+                if left.is_pending() || right.is_pending() {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(())
+                }
+            }
+            InternalState::LeftFinished => poll_side_progress(&mut this, PollNext::Right, cx),
+            InternalState::RightFinished => poll_side_progress(&mut this, PollNext::Left, cx),
+            InternalState::BothFinished => Poll::Ready(()),
+        }
+    }
 }
 
 impl<St1, St2, Clos, State> fmt::Debug for SelectWithStrategy<St1, St2, Clos, State>
 where
-    St1: fmt::Debug,
-    St2: fmt::Debug,
+    St1: Stream + fmt::Debug,
+    St2: Stream<Item = St1::Item> + fmt::Debug,
     State: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

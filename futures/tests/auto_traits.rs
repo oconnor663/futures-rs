@@ -1543,19 +1543,23 @@ mod stream {
     assert_not_impl!(Scan<PinnedStream, (), (), ()>: Unpin);
     assert_not_impl!(Scan<UnpinStream, (), PhantomPinned, ()>: Unpin);
 
-    assert_impl!(Select<(), ()>: Send);
-    assert_not_impl!(Select<*const (), ()>: Send);
-    assert_not_impl!(Select<(), *const ()>: Send);
-    assert_impl!(Select<(), ()>: Sync);
-    assert_not_impl!(Select<*const (), ()>: Sync);
-    assert_not_impl!(Select<(), *const ()>: Sync);
-    assert_impl!(Select<(), ()>: Unpin);
-    assert_not_impl!(Select<PhantomPinned, ()>: Unpin);
-    assert_not_impl!(Select<(), PhantomPinned>: Unpin);
+    assert_impl!(Select<SendStream<()>, SendStream<()>>: Send);
+    assert_not_impl!(Select<SendStream, SendStream>: Send);
+    assert_not_impl!(Select<LocalStream<()>, SendStream<()>>: Send);
+    assert_not_impl!(Select<SendStream<()>, LocalStream<()>>: Send);
+    assert_impl!(Select<SyncStream<()>, SyncStream<()>>: Sync);
+    assert_not_impl!(Select<SyncStream, SyncStream>: Sync);
+    assert_not_impl!(Select<LocalStream<()>, SyncStream<()>>: Sync);
+    assert_not_impl!(Select<SyncStream<()>, LocalStream<()>>: Sync);
+    assert_impl!(Select<UnpinStream, UnpinStream>: Unpin);
+    assert_not_impl!(Select<PinnedStream, UnpinStream>: Unpin);
+    assert_not_impl!(Select<UnpinStream, PinnedStream>: Unpin);
 
     assert_impl!(SelectAll<SendStream<()>>: Send);
+    assert_not_impl!(SelectAll<SendStream>: Send);
     assert_not_impl!(SelectAll<LocalStream<()>>: Send);
     assert_impl!(SelectAll<SendSyncStream<()>>: Sync);
+    assert_not_impl!(SelectAll<SendSyncStream>: Sync);
     assert_not_impl!(SelectAll<LocalStream<()>>: Sync);
     assert_impl!(SelectAll<UnpinStream>: Unpin);
 

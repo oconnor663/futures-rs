@@ -1,17 +1,69 @@
 use super::assert_stream;
-use crate::stream::{select_with_strategy, PollNext, SelectWithStrategy};
-use core::pin::Pin;
+use crate::stream::{Fuse, StreamExt};
+use core::{fmt, pin::Pin};
 use futures_core::stream::{FusedStream, Stream};
 use futures_core::task::{Context, Poll};
 use pin_project_lite::pin_project;
 
 pin_project! {
     /// Stream for the [`select()`] function.
-    #[derive(Debug)]
     #[must_use = "streams do nothing unless polled"]
-    pub struct Select<St1, St2> {
+    #[project = SelectProj]
+    pub struct Select<St1, St2>
+    where
+        St1: Stream,
+        St2: Stream<Item = St1::Item>,
+    {
         #[pin]
-        inner: SelectWithStrategy<St1, St2, fn(&mut PollNext)-> PollNext, PollNext>,
+        stream1: Fuse<St1>,
+        #[pin]
+        stream2: Fuse<St2>,
+        poll_next_never_called: bool,
+        stream1_is_current: bool,
+        buffered: Option<St1::Item>,
+    }
+}
+
+enum EitherPin<'a, St1: Stream, St2: Stream<Item = St1::Item>> {
+    Left(Pin<&'a mut Fuse<St1>>),
+    Right(Pin<&'a mut Fuse<St2>>),
+}
+
+impl<St1: Stream, St2: Stream<Item = St1::Item>> EitherPin<'_, St1, St2> {
+    fn poll_next(self, cx: &mut Context<'_>) -> Poll<Option<St1::Item>> {
+        match self {
+            Self::Left(stream) => stream.poll_next(cx),
+            Self::Right(stream) => stream.poll_next(cx),
+        }
+    }
+
+    fn poll_progress(self, cx: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Left(stream) => stream.poll_progress(cx),
+            Self::Right(stream) => stream.poll_progress(cx),
+        }
+    }
+}
+
+impl<St1: Stream, St2: Stream<Item = St1::Item>> SelectProj<'_, St1, St2> {
+    fn current_stream(&mut self) -> EitherPin<'_, St1, St2> {
+        if *self.stream1_is_current {
+            EitherPin::Left(self.stream1.as_mut())
+        } else {
+            EitherPin::Right(self.stream2.as_mut())
+        }
+    }
+
+    fn other_stream(&mut self) -> EitherPin<'_, St1, St2> {
+        if *self.stream1_is_current {
+            EitherPin::Right(self.stream2.as_mut())
+        } else {
+            EitherPin::Left(self.stream1.as_mut())
+        }
+    }
+
+    fn swap_current_stream(&mut self) {
+        *self.stream1_is_current = !*self.stream1_is_current;
     }
 }
 
@@ -49,20 +101,24 @@ where
     St1: Stream,
     St2: Stream<Item = St1::Item>,
 {
-    fn round_robin(last: &mut PollNext) -> PollNext {
-        last.toggle()
-    }
-
     assert_stream::<St1::Item, _>(Select {
-        inner: select_with_strategy(stream1, stream2, round_robin),
+        stream1: stream1.fuse(),
+        stream2: stream2.fuse(),
+        poll_next_never_called: true,
+        stream1_is_current: true,
+        buffered: None,
     })
 }
 
-impl<St1, St2> Select<St1, St2> {
+impl<St1, St2> Select<St1, St2>
+where
+    St1: Stream,
+    St2: Stream<Item = St1::Item>,
+{
     /// Acquires a reference to the underlying streams that this combinator is
     /// pulling from.
     pub fn get_ref(&self) -> (&St1, &St2) {
-        self.inner.get_ref()
+        (self.stream1.get_ref(), self.stream2.get_ref())
     }
 
     /// Acquires a mutable reference to the underlying streams that this
@@ -71,7 +127,7 @@ impl<St1, St2> Select<St1, St2> {
     /// Note that care must be taken to avoid tampering with the state of the
     /// stream which may otherwise confuse this combinator.
     pub fn get_mut(&mut self) -> (&mut St1, &mut St2) {
-        self.inner.get_mut()
+        (self.stream1.get_mut(), self.stream2.get_mut())
     }
 
     /// Acquires a pinned mutable reference to the underlying streams that this
@@ -81,7 +137,7 @@ impl<St1, St2> Select<St1, St2> {
     /// stream which may otherwise confuse this combinator.
     pub fn get_pin_mut(self: Pin<&mut Self>) -> (Pin<&mut St1>, Pin<&mut St2>) {
         let this = self.project();
-        this.inner.get_pin_mut()
+        (this.stream1.get_pin_mut(), this.stream2.get_pin_mut())
     }
 
     /// Consumes this combinator, returning the underlying streams.
@@ -89,7 +145,20 @@ impl<St1, St2> Select<St1, St2> {
     /// Note that this may discard intermediate state of this combinator, so
     /// care should be taken to avoid losing resources when this is called.
     pub fn into_inner(self) -> (St1, St2) {
-        self.inner.into_inner()
+        (self.stream1.into_inner(), self.stream2.into_inner())
+    }
+}
+
+impl<St1, St2> fmt::Debug for Select<St1, St2>
+where
+    St1: Stream + fmt::Debug,
+    St2: Stream<Item = St1::Item> + fmt::Debug,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Select")
+            .field("stream1", &self.stream1)
+            .field("stream2", &self.stream2)
+            .finish()
     }
 }
 
@@ -99,7 +168,7 @@ where
     St2: Stream<Item = St1::Item>,
 {
     fn is_terminated(&self) -> bool {
-        self.inner.is_terminated()
+        self.stream1.is_done() && self.stream2.is_done()
     }
 }
 
@@ -111,7 +180,57 @@ where
     type Item = St1::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<St1::Item>> {
-        let this = self.project();
-        this.inner.poll_next(cx)
+        let mut this = self.project();
+        *this.poll_next_never_called = false;
+
+        if let Some(item) = this.buffered.take() {
+            // `poll_progress` got this item from the current stream.
+            this.swap_current_stream();
+            return Poll::Ready(Some(item));
+        }
+
+        if let Poll::Ready(Some(item)) = this.current_stream().poll_next(cx) {
+            this.swap_current_stream();
+            return Poll::Ready(Some(item));
+        }
+        if let Poll::Ready(Some(item)) = this.other_stream().poll_next(cx) {
+            return Poll::Ready(Some(item));
+        }
+
+        if this.stream1.is_done() && this.stream2.is_done() {
+            Poll::Ready(None)
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+
+        if *this.poll_next_never_called {
+            let progress1 = this.stream1.as_mut().poll_progress(cx);
+            let progress2 = this.stream2.as_mut().poll_progress(cx);
+            return if progress1.is_pending() || progress2.is_pending() {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            };
+        }
+
+        let mut progress = Poll::Ready(());
+        if this.buffered.is_none() {
+            match this.current_stream().poll_next(cx) {
+                Poll::Ready(Some(item)) => *this.buffered = Some(item),
+                Poll::Ready(None) => {}
+                Poll::Pending => progress = Poll::Pending,
+            }
+        }
+        if this.buffered.is_some() && this.current_stream().poll_progress(cx).is_pending() {
+            progress = Poll::Pending;
+        }
+        if this.other_stream().poll_progress(cx).is_pending() {
+            progress = Poll::Pending;
+        }
+        progress
     }
 }

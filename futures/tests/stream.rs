@@ -811,6 +811,226 @@ fn for_each_concurrent_progresses_stream_at_limit() {
 }
 
 #[test]
+fn select_with_strategy_does_not_consult_strategy_for_buffered_item() {
+    struct PendingThenReady {
+        polls: usize,
+    }
+
+    impl Stream for PendingThenReady {
+        type Item = i32;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls += 1;
+            match self.polls {
+                1 => Poll::Pending,
+                2 => Poll::Ready(Some(1)),
+                _ => Poll::Pending,
+            }
+        }
+    }
+
+    let strategy_calls = Rc::new(Cell::new(0));
+    let count = strategy_calls.clone();
+    let mut stream = stream::select_with_strategy(
+        PendingThenReady { polls: 0 },
+        stream::iter([2]),
+        move |_: &mut ()| {
+            count.set(count.get() + 1);
+            stream::PollNext::Left
+        },
+    );
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(2)));
+    assert_eq!(strategy_calls.get(), 1);
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(1)));
+    assert_eq!(strategy_calls.get(), 1);
+}
+
+#[test]
+fn select_runs_only_the_non_yielding_stream_in_the_background() {
+    struct CountPolls {
+        item: Option<i32>,
+        next_polls: Rc<Cell<usize>>,
+        progress_polls: Rc<Cell<usize>>,
+    }
+
+    impl Stream for CountPolls {
+        type Item = i32;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.next_polls.set(self.next_polls.get() + 1);
+            match self.item.take() {
+                Some(item) => Poll::Ready(Some(item)),
+                None => Poll::Pending,
+            }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            self.progress_polls.set(self.progress_polls.get() + 1);
+            Poll::Ready(())
+        }
+    }
+
+    let left_next = Rc::new(Cell::new(0));
+    let left_progress = Rc::new(Cell::new(0));
+    let right_next = Rc::new(Cell::new(0));
+    let right_progress = Rc::new(Cell::new(0));
+    let mut stream = stream::select(
+        CountPolls {
+            item: Some(1),
+            next_polls: left_next.clone(),
+            progress_polls: left_progress.clone(),
+        },
+        CountPolls {
+            item: Some(2),
+            next_polls: right_next.clone(),
+            progress_polls: right_progress.clone(),
+        },
+    );
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(1)));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!((left_next.get(), right_next.get()), (1, 1));
+
+    // The one buffer slot is full, so further progress only progresses both streams.
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!((left_next.get(), right_next.get()), (1, 1));
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(2)));
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    assert_eq!((left_next.get(), right_next.get()), (2, 1));
+}
+
+#[test]
+fn select_with_strategy_progresses_pending_side_while_buffer_is_full() {
+    struct Left {
+        next_polls: usize,
+    }
+
+    impl Stream for Left {
+        type Item = i32;
+
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.next_polls += 1;
+            if self.next_polls == 2 {
+                Poll::Ready(Some(1))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    struct Right {
+        progress_polls: Rc<Cell<usize>>,
+    }
+
+    impl Stream for Right {
+        type Item = i32;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            self.progress_polls.set(self.progress_polls.get() + 1);
+            Poll::Ready(())
+        }
+    }
+
+    let right_progress = Rc::new(Cell::new(0));
+    let mut stream = stream::select_with_strategy(
+        Left { next_polls: 0 },
+        Right { progress_polls: right_progress.clone() },
+        |_: &mut ()| stream::PollNext::Left,
+    );
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_pending());
+    assert_eq!(right_progress.get(), 1);
+}
+
+#[test]
+fn select_all_progress_buffers_one_item_per_stream() {
+    let mut stream = stream::select_all([stream::iter([1]), stream::iter([2]), stream::iter([3])]);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(stream.len(), 3);
+    assert_eq!(stream.iter().len(), 3);
+
+    let mut outputs = Vec::new();
+    for _ in 0..3 {
+        let Poll::Ready(Some(item)) = Pin::new(&mut stream).poll_next(&mut cx) else { panic!() };
+        outputs.push(item);
+    }
+    outputs.sort_unstable();
+    assert_eq!(outputs, [1, 2, 3]);
+}
+
+#[test]
+fn select_all_progresses_streams_with_buffered_items() {
+    let first_progress = Rc::new(Cell::new(0));
+    let second_progress = Rc::new(Cell::new(0));
+    let mut stream = stream::select_all([
+        ProgressCountingStream { yielded: false, progress_polls: first_progress.clone() },
+        ProgressCountingStream { yielded: false, progress_polls: second_progress.clone() },
+    ]);
+    let mut cx = noop_context();
+
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    assert_eq!((first_progress.get(), second_progress.get()), (0, 0));
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    assert_eq!((first_progress.get(), second_progress.get()), (1, 1));
+}
+
+#[test]
+fn select_all_only_progresses_just_yielded_stream() {
+    struct CountPolls {
+        next_polls: Rc<Cell<usize>>,
+        progress_polls: Rc<Cell<usize>>,
+    }
+
+    impl Stream for CountPolls {
+        type Item = ();
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let polls = self.next_polls.get() + 1;
+            self.next_polls.set(polls);
+            if polls == 1 {
+                Poll::Ready(Some(()))
+            } else {
+                Poll::Pending
+            }
+        }
+
+        fn poll_progress(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
+            self.progress_polls.set(self.progress_polls.get() + 1);
+            Poll::Ready(())
+        }
+    }
+
+    let next_polls = Rc::new(Cell::new(0));
+    let progress_polls = Rc::new(Cell::new(0));
+    let mut stream = stream::select_all([CountPolls {
+        next_polls: next_polls.clone(),
+        progress_polls: progress_polls.clone(),
+    }]);
+    let mut cx = noop_context();
+
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(())));
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.get(), 1);
+    assert_eq!(progress_polls.get(), 1);
+
+    assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+    assert_eq!(next_polls.get(), 2);
+}
+
+#[test]
 fn try_for_each_concurrent_progresses_stream_at_limit() {
     let progress_polls = Rc::new(Cell::new(0));
     let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() }

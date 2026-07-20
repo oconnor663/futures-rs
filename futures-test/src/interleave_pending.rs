@@ -95,6 +95,10 @@ impl<St: Stream> Stream for InterleavePending<St> {
         self.poll_with(cx, St::poll_next)
     }
 
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        self.poll_with(cx, Stream::poll_progress)
+    }
+
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
     }
