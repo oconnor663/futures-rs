@@ -10,7 +10,7 @@ use futures::executor::block_on;
 use futures::future::{self, Future};
 use futures::lock::Mutex;
 use futures::sink::SinkExt;
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::task::Poll;
 use futures::{ready, FutureExt};
 use futures_core::Stream;
@@ -704,6 +704,118 @@ fn for_each_polls_progress_while_body_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let stream = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
     let mut consumer = stream.for_each(|()| future::pending());
+    let mut cx = noop_context();
+
+    assert!(consumer.poll_unpin(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+fn buffer_unordered_progress_fills_available_capacity() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() }
+        .map(|()| future::pending::<()>());
+    let mut stream = inner.buffer_unordered(1);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+fn buffer_unordered_does_not_progress_after_pending_next() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() }
+        .map(|()| future::pending::<()>());
+    let mut stream = inner.buffer_unordered(2);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 0);
+}
+
+#[test]
+fn buffered_progress_does_not_refill_completed_slots() {
+    let next_polls = Rc::new(Cell::new(0));
+    let count = next_polls.clone();
+    let inner = stream::iter([future::ready(1), future::ready(2), future::ready(3)])
+        .inspect(move |_| count.set(count.get() + 1));
+    let mut stream = inner.buffered(2);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(next_polls.get(), 2);
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(1)));
+}
+
+#[test]
+fn try_buffered_progress_prioritizes_outer_error() {
+    let inner = stream::iter([Ok(future::ready(Ok::<_, &'static str>(1))), Err("outer error")]);
+    let mut stream = inner.try_buffered(2);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Err("outer error"))));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Ok(1))));
+}
+
+#[test]
+fn try_buffer_unordered_progress_prioritizes_outer_error() {
+    let inner = stream::iter([Ok(future::ready(Ok::<_, &'static str>(1))), Err("outer error")]);
+    let mut stream = inner.try_buffer_unordered(2);
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Err("outer error"))));
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(Ok(1))));
+}
+
+#[test]
+fn flatten_unordered_buffered_inner_occupies_limit_slot() {
+    let outer_polls = Rc::new(Cell::new(0));
+    let count = outer_polls.clone();
+    let outer = stream::iter([stream::iter([1]), stream::iter([2])])
+        .inspect(move |_| count.set(count.get() + 1));
+    let mut stream = outer.flatten_unordered(Some(1));
+    let mut cx = noop_context();
+
+    assert!(Pin::new(&mut stream).poll_progress(&mut cx).is_ready());
+    for _ in 0..3 {
+        _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    }
+    assert_eq!(outer_polls.get(), 1);
+    assert_eq!(Pin::new(&mut stream).poll_next(&mut cx), Poll::Ready(Some(1)));
+}
+
+#[test]
+fn flatten_unordered_progresses_inner_with_buffered_item() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
+    let mut stream = stream::iter([inner]).flatten_unordered(None);
+    let mut cx = noop_context();
+
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    _ = Pin::new(&mut stream).poll_progress(&mut cx);
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+fn for_each_concurrent_progresses_stream_at_limit() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
+    let mut consumer = inner.for_each_concurrent(1, |()| future::pending());
+    let mut cx = noop_context();
+
+    assert!(consumer.poll_unpin(&mut cx).is_pending());
+    assert_eq!(progress_polls.get(), 1);
+}
+
+#[test]
+fn try_for_each_concurrent_progresses_stream_at_limit() {
+    let progress_polls = Rc::new(Cell::new(0));
+    let inner = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() }
+        .map(Ok::<_, ()>);
+    let mut consumer = inner.try_for_each_concurrent(1, |()| future::pending::<Result<(), ()>>());
     let mut cx = noop_context();
 
     assert!(consumer.poll_unpin(&mut cx).is_pending());

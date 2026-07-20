@@ -20,6 +20,7 @@ pin_project! {
         #[pin]
         stream: Fuse<St>,
         in_progress_queue: FuturesUnordered<St::Item>,
+        stream_pending: bool,
         max: usize,
     }
 }
@@ -47,6 +48,7 @@ where
         Self {
             stream: super::Fuse::new(stream),
             in_progress_queue: FuturesUnordered::new(),
+            stream_pending: false,
             max: n,
         }
     }
@@ -68,14 +70,30 @@ where
         // our queue of futures.
         while this.in_progress_queue.len() < *this.max {
             match this.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(fut)) => this.in_progress_queue.push(fut),
-                Poll::Ready(None) | Poll::Pending => break,
+                Poll::Ready(Some(fut)) => {
+                    *this.stream_pending = false;
+                    this.in_progress_queue.push(fut);
+                }
+                Poll::Pending => {
+                    *this.stream_pending = true;
+                    break;
+                }
+                Poll::Ready(None) => {
+                    *this.stream_pending = false;
+                    break;
+                }
             }
         }
 
         // Attempt to pull the next value from the in_progress_queue
         match this.in_progress_queue.poll_next_unpin(cx) {
-            x @ Poll::Pending | x @ Poll::Ready(Some(_)) => return x,
+            Poll::Ready(Some(item)) => return Poll::Ready(Some(item)),
+            Poll::Pending => {
+                if !*this.stream_pending && !this.stream.is_done() {
+                    _ = this.stream.as_mut().poll_progress(cx);
+                }
+                return Poll::Pending;
+            }
             Poll::Ready(None) => {}
         }
 
@@ -84,6 +102,41 @@ where
             Poll::Ready(None)
         } else {
             Poll::Pending
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+
+        while this.in_progress_queue.len() < *this.max {
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(fut)) => {
+                    *this.stream_pending = false;
+                    this.in_progress_queue.push(fut);
+                }
+                Poll::Pending => {
+                    *this.stream_pending = true;
+                    break;
+                }
+                Poll::Ready(None) => {
+                    *this.stream_pending = false;
+                    break;
+                }
+            }
+        }
+
+        let stream_progress = if !*this.stream_pending && !this.stream.is_done() {
+            this.stream.as_mut().poll_progress(cx)
+        } else if *this.stream_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        };
+        let queue_progress = Pin::new(this.in_progress_queue).poll_progress(cx);
+
+        match (stream_progress, queue_progress) {
+            (Poll::Ready(()), Poll::Ready(())) => Poll::Ready(()),
+            _ => Poll::Pending,
         }
     }
 

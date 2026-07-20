@@ -2,7 +2,6 @@ use crate::stream::{Fuse, FusedStream, FuturesOrdered, StreamExt};
 use core::fmt;
 use core::pin::Pin;
 use futures_core::future::Future;
-use futures_core::ready;
 use futures_core::stream::Stream;
 use futures_core::task::{Context, Poll};
 #[cfg(feature = "sink")]
@@ -20,6 +19,7 @@ pin_project! {
         #[pin]
         stream: Fuse<St>,
         in_progress_queue: FuturesOrdered<St::Item>,
+        stream_pending: bool,
         max: usize,
     }
 }
@@ -44,7 +44,12 @@ where
     St::Item: Future,
 {
     pub(super) fn new(stream: St, n: usize) -> Self {
-        Self { stream: super::Fuse::new(stream), in_progress_queue: FuturesOrdered::new(), max: n }
+        Self {
+            stream: super::Fuse::new(stream),
+            in_progress_queue: FuturesOrdered::new(),
+            stream_pending: false,
+            max: n,
+        }
     }
 
     delegate_access_inner!(stream, St, (.));
@@ -64,15 +69,31 @@ where
         // our queue of futures.
         while this.in_progress_queue.len() < *this.max {
             match this.stream.as_mut().poll_next(cx) {
-                Poll::Ready(Some(fut)) => this.in_progress_queue.push_back(fut),
-                Poll::Ready(None) | Poll::Pending => break,
+                Poll::Ready(Some(fut)) => {
+                    *this.stream_pending = false;
+                    this.in_progress_queue.push_back(fut);
+                }
+                Poll::Pending => {
+                    *this.stream_pending = true;
+                    break;
+                }
+                Poll::Ready(None) => {
+                    *this.stream_pending = false;
+                    break;
+                }
             }
         }
 
         // Attempt to pull the next value from the in_progress_queue
-        let res = this.in_progress_queue.poll_next_unpin(cx);
-        if let Some(val) = ready!(res) {
-            return Poll::Ready(Some(val));
+        match this.in_progress_queue.poll_next_unpin(cx) {
+            Poll::Ready(Some(val)) => return Poll::Ready(Some(val)),
+            Poll::Pending => {
+                if !*this.stream_pending && !this.stream.is_done() {
+                    _ = this.stream.as_mut().poll_progress(cx);
+                }
+                return Poll::Pending;
+            }
+            Poll::Ready(None) => {}
         }
 
         // If more values are still coming from the stream, we're not done yet
@@ -80,6 +101,41 @@ where
             Poll::Ready(None)
         } else {
             Poll::Pending
+        }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut this = self.project();
+
+        while this.in_progress_queue.len() < *this.max {
+            match this.stream.as_mut().poll_next(cx) {
+                Poll::Ready(Some(fut)) => {
+                    *this.stream_pending = false;
+                    this.in_progress_queue.push_back(fut);
+                }
+                Poll::Pending => {
+                    *this.stream_pending = true;
+                    break;
+                }
+                Poll::Ready(None) => {
+                    *this.stream_pending = false;
+                    break;
+                }
+            }
+        }
+
+        let stream_progress = if !*this.stream_pending && !this.stream.is_done() {
+            this.stream.as_mut().poll_progress(cx)
+        } else if *this.stream_pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        };
+        let queue_progress = Pin::new(this.in_progress_queue).poll_progress(cx);
+
+        match (stream_progress, queue_progress) {
+            (Poll::Ready(()), Poll::Ready(())) => Poll::Ready(()),
+            _ => Poll::Pending,
         }
     }
 

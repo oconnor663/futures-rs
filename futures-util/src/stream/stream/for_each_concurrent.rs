@@ -19,6 +19,7 @@ pin_project! {
         stream: Option<St>,
         f: F,
         futures: FuturesUnordered<Fut>,
+        stream_pending: bool,
         limit: Option<NonZeroUsize>,
     }
 }
@@ -50,6 +51,7 @@ where
             limit: limit.and_then(NonZeroUsize::new),
             f,
             futures: FuturesUnordered::new(),
+            stream_pending: false,
         }
     }
 }
@@ -84,14 +86,19 @@ where
                 let elem = if let Some(stream) = this.stream.as_mut().as_pin_mut() {
                     match stream.poll_next(cx) {
                         Poll::Ready(Some(elem)) => {
+                            *this.stream_pending = false;
                             made_progress_this_iter = true;
                             Some(elem)
                         }
                         Poll::Ready(None) => {
+                            *this.stream_pending = false;
                             stream_completed = true;
                             None
                         }
-                        Poll::Pending => None,
+                        Poll::Pending => {
+                            *this.stream_pending = true;
+                            None
+                        }
                     }
                 } else {
                     None
@@ -115,6 +122,11 @@ where
             }
 
             if !made_progress_this_iter {
+                if !*this.stream_pending {
+                    if let Some(stream) = this.stream.as_mut().as_pin_mut() {
+                        _ = stream.poll_progress(cx);
+                    }
+                }
                 return Poll::Pending;
             }
         }

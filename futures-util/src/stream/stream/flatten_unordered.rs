@@ -1,4 +1,4 @@
-use alloc::sync::Arc;
+use alloc::{collections::VecDeque, sync::Arc};
 use core::{
     cell::UnsafeCell,
     convert::identity,
@@ -276,6 +276,37 @@ impl<St: Stream + Unpin> Future for PollStreamFut<St> {
     }
 }
 
+impl<St: Stream + Unpin> PollStreamFut<St> {
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        match self.project().stream.as_pin_mut() {
+            Some(stream) => stream.poll_progress(cx),
+            None => Poll::Ready(()),
+        }
+    }
+}
+
+enum ReadyItem<St: Stream + Unpin> {
+    Inner { item: St::Item, next_item_fut: PollStreamFut<St> },
+    Base(St::Item),
+}
+
+impl<St: Stream + Unpin> ReadyItem<St> {
+    fn is_inner(&self) -> bool {
+        matches!(self, Self::Inner { .. })
+    }
+
+    fn is_base(&self) -> bool {
+        matches!(self, Self::Base(_))
+    }
+
+    fn poll_progress(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Inner { next_item_fut, .. } => Pin::new(next_item_fut).poll_progress(cx),
+            Self::Base(_) => Poll::Ready(()),
+        }
+    }
+}
+
 pin_project! {
     /// Stream for the [`flatten_unordered`](super::StreamExt::flatten_unordered)
     /// method with ability to specify flow controller.
@@ -291,6 +322,7 @@ pin_project! {
         inner_streams: FuturesUnordered<PollStreamFut<St::Item>>,
         #[pin]
         stream: St,
+        ready_items: VecDeque<ReadyItem<St::Item>>,
         poll_state: SharedPollState,
         limit: Option<NonZeroUsize>,
         is_stream_done: bool,
@@ -311,6 +343,7 @@ where
             .field("inner_streams", &self.inner_streams)
             .field("limit", &self.limit)
             .field("stream", &self.stream)
+            .field("ready_items", &self.ready_items.len())
             .field("is_stream_done", &self.is_stream_done)
             .field("flow_controller", &self.flow_controller)
             .finish()
@@ -329,6 +362,7 @@ where
         Self {
             inner_streams: FuturesUnordered::new(),
             stream,
+            ready_items: VecDeque::new(),
             is_stream_done: false,
             limit: limit.and_then(NonZeroUsize::new),
             inner_streams_waker: Arc::new(WrappedWaker {
@@ -377,7 +411,11 @@ where
 {
     /// Checks if current `inner_streams` bucket size is greater than optional limit.
     fn is_exceeded_limit(&self) -> bool {
-        self.limit.map_or(false, |limit| self.inner_streams.len() >= limit.get())
+        self.limit.is_some_and(|limit| {
+            let buffered_inner_streams =
+                self.ready_items.iter().filter(|item| item.is_inner()).count();
+            self.inner_streams.len() + buffered_inner_streams >= limit.get()
+        })
     }
 }
 
@@ -388,7 +426,7 @@ where
     St::Item: Stream + Unpin,
 {
     fn is_terminated(&self) -> bool {
-        self.stream.is_terminated() && self.inner_streams.is_empty()
+        self.ready_items.is_empty() && self.stream.is_terminated() && self.inner_streams.is_empty()
     }
 }
 
@@ -405,6 +443,15 @@ where
         let mut need_to_poll_next = NONE;
 
         let mut this = self.as_mut().project();
+        if let Some(ready) = this.ready_items.pop_front() {
+            return match ready {
+                ReadyItem::Inner { item, next_item_fut } => {
+                    this.inner_streams.as_mut().push(next_item_fut);
+                    Poll::Ready(Some(item))
+                }
+                ReadyItem::Base(item) => Poll::Ready(Some(item)),
+            };
+        }
 
         // Attempt to start polling, in case some waker is holding the lock, wait in loop
         let (mut poll_state_value, state_bomb) = loop {
@@ -522,6 +569,121 @@ where
 
             Poll::Pending
         }
+    }
+
+    fn poll_progress(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let mut progress = Poll::Ready(());
+        let mut need_to_poll_next = NONE;
+        let mut this = self.project();
+
+        // Attempt to start polling, in case some waker is holding the lock, wait in loop
+        let (mut poll_state_value, state_bomb) = loop {
+            if let Some(value) = this.poll_state.start_polling() {
+                break value;
+            }
+        };
+
+        // Safety: now state is `POLLING`.
+        unsafe {
+            WrappedWaker::replace_waker(this.stream_waker, cx);
+            WrappedWaker::replace_waker(this.inner_streams_waker, cx)
+        };
+
+        if !this.ready_items.is_empty() {
+            let ready_waker = waker(this.inner_streams_waker.clone());
+            let mut ready_cx = Context::from_waker(&ready_waker);
+            for ready in this.ready_items.iter_mut() {
+                if ready.poll_progress(&mut ready_cx).is_pending() {
+                    progress = Poll::Pending;
+                }
+            }
+        }
+
+        let base_item_ready = this.ready_items.iter().any(ReadyItem::is_base);
+
+        if poll_state_value & NEED_TO_POLL_STREAM != NONE {
+            if base_item_ready {
+                let stream_waker = waker(this.stream_waker.clone());
+                let mut stream_cx = Context::from_waker(&stream_waker);
+                if this.stream.as_mut().poll_progress(&mut stream_cx).is_pending() {
+                    progress = Poll::Pending;
+                }
+            } else {
+                let mut stream_waker = None;
+
+                // Fill the concurrency limit before polling inner streams.
+                loop {
+                    if this.is_exceeded_limit() || *this.is_stream_done {
+                        if !*this.is_stream_done {
+                            need_to_poll_next |= NEED_TO_POLL_STREAM;
+                        }
+                        break;
+                    }
+
+                    let mut stream_cx = Context::from_waker(
+                        stream_waker.get_or_insert_with(|| waker(this.stream_waker.clone())),
+                    );
+
+                    match this.stream.as_mut().poll_next(&mut stream_cx) {
+                        Poll::Ready(Some(item)) => {
+                            let next_item_fut = match Fc::next_step(item) {
+                                FlowStep::Return(item) => {
+                                    need_to_poll_next |= NEED_TO_POLL_STREAM;
+                                    this.ready_items.push_back(ReadyItem::Base(item));
+                                    break;
+                                }
+                                FlowStep::Continue(inner_stream) => {
+                                    PollStreamFut::new(inner_stream)
+                                }
+                            };
+                            this.inner_streams.as_mut().push(next_item_fut);
+                            poll_state_value |= NEED_TO_POLL_INNER_STREAMS;
+                        }
+                        Poll::Ready(None) => {
+                            *this.is_stream_done = true;
+                        }
+                        Poll::Pending => {
+                            progress = Poll::Pending;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if poll_state_value & NEED_TO_POLL_INNER_STREAMS != NONE {
+            let inner_streams_waker = waker(this.inner_streams_waker.clone());
+            let mut inner_cx = Context::from_waker(&inner_streams_waker);
+
+            loop {
+                match this.inner_streams.as_mut().poll_next(&mut inner_cx) {
+                    Poll::Ready(Some(Some((item, next_item_fut)))) => {
+                        this.ready_items.push_back(ReadyItem::Inner { item, next_item_fut });
+                    }
+                    Poll::Ready(Some(None)) => {}
+                    Poll::Pending => {
+                        progress = Poll::Pending;
+                        break;
+                    }
+                    Poll::Ready(None) => break,
+                }
+            }
+        }
+
+        state_bomb.deactivate();
+
+        let mut force_wake = need_to_poll_next & NEED_TO_POLL_STREAM != NONE
+            && !this.is_exceeded_limit()
+            || need_to_poll_next & NEED_TO_POLL_INNER_STREAMS != NONE;
+
+        poll_state_value = this.poll_state.stop_polling(need_to_poll_next, force_wake);
+        force_wake |= poll_state_value & NEED_TO_POLL_ALL != NONE;
+
+        if force_wake {
+            cx.waker().wake_by_ref();
+        }
+
+        progress
     }
 }
 
