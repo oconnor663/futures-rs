@@ -737,7 +737,7 @@ fn chunks_poll_progress_panics_with_partial_chunk() {
 fn zip_progresses_queued_side_when_other_side_is_pending() {
     let progress_polls = Rc::new(Cell::new(0));
     let first = ProgressCountingStream { yielded: false, progress_polls: progress_polls.clone() };
-    let mut stream = first.zip(stream::pending());
+    let mut stream = first.zip(stream::pending::<()>());
     let mut cx = noop_context();
 
     assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());

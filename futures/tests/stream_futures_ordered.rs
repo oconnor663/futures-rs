@@ -1,10 +1,27 @@
 use futures::channel::oneshot;
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{self, join, Future, FutureExt, TryFutureExt};
-use futures::stream::{FuturesOrdered, StreamExt};
+use futures::stream::{FuturesOrdered, Stream, StreamExt};
 use futures::task::Poll;
 use futures_test::task::noop_context;
 use std::any::Any;
+use std::pin::Pin;
+
+#[test]
+fn poll_progress_buffers_outputs_in_order() {
+    let (first_tx, first_rx) = oneshot::channel::<i32>();
+    let (second_tx, second_rx) = oneshot::channel::<i32>();
+    let mut stream = vec![first_rx, second_rx].into_iter().collect::<FuturesOrdered<_>>();
+    let mut cx = noop_context();
+
+    second_tx.send(2).unwrap();
+    assert_eq!(Pin::new(&mut stream).poll_progress(&mut cx), Poll::Pending);
+
+    first_tx.send(1).unwrap();
+    assert_eq!(Pin::new(&mut stream).poll_progress(&mut cx), Poll::Ready(()));
+    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(1))));
+    assert_eq!(stream.poll_next_unpin(&mut cx), Poll::Ready(Some(Ok(2))));
+}
 
 #[test]
 fn works_1() {
