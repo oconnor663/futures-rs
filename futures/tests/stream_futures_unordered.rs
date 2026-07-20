@@ -1,7 +1,7 @@
 use futures::channel::oneshot;
 use futures::executor::{block_on, block_on_stream};
 use futures::future::{self, join, Future, FutureExt};
-use futures::stream::{FusedStream, FuturesUnordered, StreamExt};
+use futures::stream::{FusedStream, FuturesUnordered, Stream, StreamExt};
 use futures::task::{Context, Poll};
 use futures_test::future::FutureTestExt;
 use futures_test::task::noop_context;
@@ -35,6 +35,27 @@ fn is_terminated() {
     assert_eq!(tasks.is_terminated(), false);
     assert_eq!(tasks.poll_next_unpin(&mut cx), Poll::Ready(None));
     assert_eq!(tasks.is_terminated(), true);
+}
+
+#[test]
+fn poll_progress_buffers_ready_outputs() {
+    let mut cx = noop_context();
+    let mut tasks =
+        vec![future::ready(1), future::ready(2)].into_iter().collect::<FuturesUnordered<_>>();
+
+    assert_eq!(Pin::new(&mut tasks).poll_progress(&mut cx), Poll::Ready(()));
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks.iter().len(), 0);
+    assert!(!tasks.is_empty());
+    assert!(!tasks.is_terminated());
+
+    let Poll::Ready(Some(first)) = tasks.poll_next_unpin(&mut cx) else { panic!() };
+    let Poll::Ready(Some(second)) = tasks.poll_next_unpin(&mut cx) else { panic!() };
+    let mut outputs = vec![first, second];
+    outputs.sort_unstable();
+    assert_eq!(outputs, [1, 2]);
+    assert!(tasks.is_empty());
+    assert!(tasks.is_terminated());
 }
 
 #[test]
